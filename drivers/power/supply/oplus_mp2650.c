@@ -41,8 +41,24 @@
 #define MP2650_IINLIM_MASK	0x7f
 #define MP2650_IINLIM_STEP_MA	50
 #define MP2650_ICHG_STEP_MA	50
+#define MP2650_VREG_MASK	GENMASK(6, 1)
+#define MP2650_VREG_SHIFT	1
+#define MP2650_VREG_OFFSET_DMV	37125	/* 0.1 mV units */
+#define MP2650_VREG_STEP_DMV	125	/* 12.5 mV / step */
+#define MP2650_VREG_SAFE_RAW	0x68	/* 4362.5 mV/cell, -100 mV recharge */
+#define MP2650_VREG_MAX_MV	4435	/* vendor temp_normal_vfloat_mv */
+#define MP2650_CELL_OVP_MV	4400	/* hard SW overvoltage cutoff */
+#define MP2650_CELL_WARM_MV	4120	/* vendor temp_warm_vfloat_mv */
+#define MP2650_CELL_RECHG_MV	4250	/* recharge hysteresis floor */
 #define MP2650_CHG_EN		BIT(4)
+#define MP2650_FAST_CHG_MASK	GENMASK(2, 1)
+#define MP2650_FAST_CHG_12H	BIT(2)
+#define MP2650_CHG_TIMER_EN	BIT(3)
 #define MP2650_WDT_MASK		GENMASK(5, 4)
+#define MP2650_TERM_EN		BIT(6)
+#define MP2650_STAT_CHG_MASK	GENMASK(3, 2)
+#define MP2650_STAT_CHG_TERM	GENMASK(3, 2)
+#define MP2650_FAULT_OVP	BIT(3)
 
 #define MP2650_POLL_MS		5000
 
@@ -66,6 +82,8 @@ struct oplus_mp2650 {
 	int last_iin_ma;
 	int last_ichg_ma;
 	int last_en;
+	bool chg_full;
+	int full_cnt;
 };
 
 static enum power_supply_property mp2650_mirror_props[] = {
@@ -264,7 +282,9 @@ static void mp2650_select_limits(struct oplus_mp2650 *mp,
 	int pd_vmax_uv = 0, pd_imax_ua = 0;
 	int online, vbus_max_uv = 0, ibus_max_ua = 0;
 	int pack_mv = 7600, cell_mv = 3800;
+	int st, flt, vreg_raw;
 	bool bq_ok, is_ac = false, is_pd_src = false;
+	bool prev_full = mp->chg_full;
 	int budget_ma, max_ichg_ma;
 
 	*iin_ma = 500;
@@ -372,6 +392,74 @@ static void mp2650_select_limits(struct oplus_mp2650 *mp,
 		pack_mv = clamp(cell_mv * 2, 7000, 8800);
 	}
 
+	/* Guard VREG against accidental over-programming above 4435 mV/cell. */
+	vreg_raw = i2c_smbus_read_byte_data(mp->client, MP2650_REG_VREG);
+	if (vreg_raw >= 0) {
+		int vreg_mv = (MP2650_VREG_OFFSET_DMV +
+			       ((vreg_raw & MP2650_VREG_MASK) >> MP2650_VREG_SHIFT) *
+			       MP2650_VREG_STEP_DMV) / 10;
+
+		if (vreg_mv > MP2650_VREG_MAX_MV) {
+			dev_warn(&mp->client->dev,
+				 "mp2650 VREG too high (%dmV), clamping to 4362mV\n",
+				 vreg_mv);
+			mp2650_update_bits(mp->client, MP2650_REG_VREG, 0xff,
+					   MP2650_VREG_SAFE_RAW);
+		}
+	}
+
+	st = i2c_smbus_read_byte_data(mp->client, MP2650_REG_STATUS);
+	flt = i2c_smbus_read_byte_data(mp->client, MP2650_REG_FAULT);
+
+	if (!online) {
+		mp->chg_full = false;
+		mp->full_cnt = 0;
+	} else {
+		bool hw_term = (st >= 0 &&
+				(st & MP2650_STAT_CHG_MASK) == MP2650_STAT_CHG_TERM &&
+				((bq_ok && bq.soc >= 95) || cell_mv >= 4300));
+		bool sw_full = (bq_ok && bq.soc >= 100 && cell_mv >= 4300 &&
+				bq.curr_ua <= 250000);
+
+		if (sw_full) {
+			if (mp->full_cnt < 5)
+				mp->full_cnt++;
+		} else {
+			mp->full_cnt = 0;
+		}
+
+		if (hw_term || mp->full_cnt >= 2)
+			mp->chg_full = true;
+		else if (mp->chg_full && bq_ok &&
+			 (bq.soc <= 97 || cell_mv <= MP2650_CELL_RECHG_MV))
+			mp->chg_full = false;
+	}
+
+	if (mp->chg_full != prev_full) {
+		dev_info(&mp->client->dev,
+			 "mp2650 charge_full=%d (soc=%d cell=%dmV st=%02x)\n",
+			 mp->chg_full, bq_ok ? bq.soc : -1, cell_mv, st);
+		if (mp->fg_psy)
+			power_supply_changed(mp->fg_psy);
+	}
+
+	/* Hard cell/hardware overvoltage cutoff. */
+	if ((bq_ok && cell_mv >= MP2650_CELL_OVP_MV) ||
+	    (flt >= 0 && (flt & MP2650_FAULT_OVP))) {
+		*chg_en = 0;
+		*ichg_ma = 300;
+		*iin_ma = 500;
+		return;
+	}
+
+	/* Stop charging cleanly once full until SOC/voltage drops below hysteresis. */
+	if (mp->chg_full) {
+		*chg_en = 0;
+		*ichg_ma = 300;
+		*iin_ma = mp2650_round_50(clamp(ibus_max_ua / 1000, 500, 2000));
+		return;
+	}
+
 	if (bq_ok && bq.temp_valid) {
 		if (bq.temp_dc < 0 || bq.temp_dc > 520) {
 			*chg_en = 0;
@@ -387,6 +475,9 @@ static void mp2650_select_limits(struct oplus_mp2650 *mp,
 		if (bq.temp_dc >= 440) {
 			*iin_ma = min(max(ibus_max_ua / 1000, 500), 1000);
 			*ichg_ma = 550;
+			/* Vendor temp_warm_vfloat_mv = 4120 mV/cell */
+			if (cell_mv >= MP2650_CELL_WARM_MV)
+				*chg_en = 0;
 			return;
 		}
 	}
@@ -428,7 +519,10 @@ static void mp2650_work(struct work_struct *work)
 		u8 ichg_reg = ichg_ma / MP2650_ICHG_STEP_MA;
 
 		ret = mp2650_update_bits(mp->client, MP2650_REG_TIMER,
-					 MP2650_WDT_MASK, 0);
+					 MP2650_WDT_MASK | MP2650_TERM_EN |
+					 MP2650_CHG_TIMER_EN | MP2650_FAST_CHG_MASK,
+					 MP2650_TERM_EN | MP2650_CHG_TIMER_EN |
+					 MP2650_FAST_CHG_12H);
 		if (!ret)
 			ret = mp2650_set_iin_ramp(mp, iin_ma);
 		if (!ret)
@@ -469,20 +563,25 @@ static ssize_t debug_info_show(struct device *dev,
 	int ih = i2c_smbus_read_byte_data(c, MP2650_REG_IBUS_H);
 	int vbus_adc = (vl >= 0 && vh >= 0) ? (vh * 100 + (vl >> 6) * 25) : -1;
 	int ibus_adc = (il >= 0 && ih >= 0) ? (ih * 25 + ((il >> 6) * 25) / 4) : -1;
+	int vreg_raw = i2c_smbus_read_byte_data(c, MP2650_REG_VREG);
+	int vreg_mv = (vreg_raw >= 0) ?
+		(MP2650_VREG_OFFSET_DMV +
+		 ((vreg_raw & MP2650_VREG_MASK) >> MP2650_VREG_SHIFT) *
+		 MP2650_VREG_STEP_DMV) / 10 : -1;
 
 	return sysfs_emit(buf,
 		"online=%d ac=%d usb_type=%d pd_online=%d pd_type=%d vmax=%dmV imax=%dmA "
-		"iin=%dmA ichg=%dmA en=%d vbus_adc=%dmV ibus_adc=%dmA "
+		"iin=%dmA ichg=%dmA en=%d full=%d vreg=%dmV vbus_adc=%dmV ibus_adc=%dmA "
 		"r00=%02x r01=%02x r02=%02x r04=%02x r08=%02x r09=%02x r0f=%02x r13=%02x r14=%02x\n",
 		READ_ONCE(mp->online), READ_ONCE(mp->is_ac),
 		READ_ONCE(mp->usb_type), READ_ONCE(mp->pd_online),
 		READ_ONCE(mp->pd_type), READ_ONCE(mp->vbus_max_uv) / 1000,
 		READ_ONCE(mp->ibus_max_ua) / 1000, mp->last_iin_ma,
-		mp->last_ichg_ma, mp->last_en, vbus_adc, ibus_adc,
+		mp->last_ichg_ma, mp->last_en, mp->chg_full, vreg_mv, vbus_adc, ibus_adc,
 		i2c_smbus_read_byte_data(c, MP2650_REG_IINLIM1),
 		i2c_smbus_read_byte_data(c, MP2650_REG_VINDPM),
 		i2c_smbus_read_byte_data(c, MP2650_REG_ICHG),
-		i2c_smbus_read_byte_data(c, MP2650_REG_VREG),
+		vreg_raw,
 		i2c_smbus_read_byte_data(c, MP2650_REG_CTRL),
 		i2c_smbus_read_byte_data(c, MP2650_REG_TIMER),
 		i2c_smbus_read_byte_data(c, MP2650_REG_IINLIM2),

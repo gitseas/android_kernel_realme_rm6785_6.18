@@ -315,16 +315,16 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 			val->intval = 1;
 			return 0;
 		case POWER_SUPPLY_PROP_HEALTH:
-			if (bq.temp_valid && bq.temp_dc >= 550)
+			if (bq.temp_valid && bq.temp_dc > 520)
 				val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
-			else if (bq.temp_valid && bq.temp_dc <= 0)
+			else if (bq.temp_valid && bq.temp_dc < 0)
 				val->intval = POWER_SUPPLY_HEALTH_COLD;
 			else
 				val->intval = POWER_SUPPLY_HEALTH_GOOD;
 			return 0;
 		case POWER_SUPPLY_PROP_STATUS:
 			if (power_supply_am_i_supplied(psy) > 0) {
-				if (bq.soc >= 100 && bq.curr_ua <= 150000)
+				if (bq.soc >= 100 && bq.curr_ua <= 250000)
 					val->intval = POWER_SUPPLY_STATUS_FULL;
 				else if (bq.curr_ua > 20000)
 					val->intval = POWER_SUPPLY_STATUS_CHARGING;
