@@ -1,0 +1,10 @@
+config MTK_CAMERA_ISP_RM6785
+	bool "MediaTek MT6785 camera-isp driver (RM6785)"
+	depends on MTK_IMGSENSOR_RM6785
+	select MTK_CAMERA_ISP_SKIP_VIR_CQCNT_CHECK
+	help
+	  Port of the 4.19 MediaTek MT6785 camera-isp driver (/dev/camera-isp).
+
+config MTK_CAMERA_ISP_SKIP_VIR_CQCNT_CHECK
+	bool
+	default n

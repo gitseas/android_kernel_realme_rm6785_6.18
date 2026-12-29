@@ -6,13 +6,15 @@
  * LK initializes MP2650 to safe 2-cell settings (VREG=4.3625 V/cell, WDT off,
  * CHG_EN=1) but leaves IINLIM=500 mA and ICHG=300 mA, which cannot keep up
  * with active system load. This driver leaves voltage/cell/protection registers
- * untouched and only adjusts IINLIM, ICHG, and CHG_EN based on the USB supply
- * type (from MT6360 BC1.2) and BQ28Z610 battery temperature.
+ * untouched and only adjusts IINLIM, ICHG, and CHG_EN based on USB BC1.2
+ * (MT6360), USB-C/PD (TCPM), and BQ28Z610 battery voltage/temperature.
  */
 
+#include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
@@ -21,12 +23,20 @@
 #include "oplus_bq27541_ro.h"
 
 #define MP2650_REG_IINLIM1	0x00
+#define MP2650_REG_VINDPM	0x01
 #define MP2650_REG_ICHG		0x02
+#define MP2650_REG_VREG		0x04
 #define MP2650_REG_CTRL		0x08
 #define MP2650_REG_TIMER	0x09
 #define MP2650_REG_IINLIM2	0x0f
+#define MP2650_REG_IINLIM2_T	0x10
+#define MP2650_REG_IINLIM_TOT	0x11
 #define MP2650_REG_STATUS	0x13
 #define MP2650_REG_FAULT	0x14
+#define MP2650_REG_VBUS_L	0x1c
+#define MP2650_REG_VBUS_H	0x1d
+#define MP2650_REG_IBUS_L	0x1e
+#define MP2650_REG_IBUS_H	0x1f
 
 #define MP2650_IINLIM_MASK	0x7f
 #define MP2650_IINLIM_STEP_MA	50
@@ -39,12 +49,20 @@
 struct oplus_mp2650 {
 	struct i2c_client *client;
 	struct delayed_work work;
+	struct notifier_block psy_nb;
 	struct power_supply *usb_psy;
+	struct power_supply *pd_psy;
+	struct power_supply *fg_psy;
 	struct platform_device *chg_pdev;
 	struct power_supply *ac_mirror;
 	struct power_supply *usb_mirror;
 	int online;
 	int usb_type;
+	int pd_online;
+	int pd_type;
+	int vbus_max_uv;
+	int ibus_max_ua;
+	bool is_ac;
 	int last_iin_ma;
 	int last_ichg_ma;
 	int last_en;
@@ -53,7 +71,9 @@ struct oplus_mp2650 {
 static enum power_supply_property mp2650_mirror_props[] = {
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_CURRENT_MAX,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_VOLTAGE_MAX,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 };
 
 static int mp2650_ac_get_prop(struct power_supply *psy,
@@ -61,18 +81,19 @@ static int mp2650_ac_get_prop(struct power_supply *psy,
 			      union power_supply_propval *val)
 {
 	struct oplus_mp2650 *mp = power_supply_get_drvdata(psy);
-	bool is_ac = READ_ONCE(mp->online) &&
-		     READ_ONCE(mp->usb_type) == POWER_SUPPLY_USB_TYPE_DCP;
+	bool is_ac = READ_ONCE(mp->online) && READ_ONCE(mp->is_ac);
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
 		val->intval = is_ac ? 1 : 0;
 		return 0;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
-		val->intval = is_ac ? 2000000 : 0;
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		val->intval = is_ac ? READ_ONCE(mp->ibus_max_ua) : 0;
 		return 0;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		val->intval = is_ac ? 5000000 : 0;
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		val->intval = is_ac ? READ_ONCE(mp->vbus_max_uv) : 0;
 		return 0;
 	default:
 		return -EINVAL;
@@ -84,24 +105,19 @@ static int mp2650_usb_get_prop(struct power_supply *psy,
 			       union power_supply_propval *val)
 {
 	struct oplus_mp2650 *mp = power_supply_get_drvdata(psy);
-	int type = READ_ONCE(mp->usb_type);
-	bool is_usb = READ_ONCE(mp->online) &&
-		      type != POWER_SUPPLY_USB_TYPE_DCP;
+	bool is_usb = READ_ONCE(mp->online) && !READ_ONCE(mp->is_ac);
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
 		val->intval = is_usb ? 1 : 0;
 		return 0;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
-		if (!is_usb)
-			val->intval = 0;
-		else if (type == POWER_SUPPLY_USB_TYPE_CDP)
-			val->intval = 1500000;
-		else
-			val->intval = 500000;
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		val->intval = is_usb ? READ_ONCE(mp->ibus_max_ua) : 0;
 		return 0;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		val->intval = is_usb ? 5000000 : 0;
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		val->intval = is_usb ? READ_ONCE(mp->vbus_max_uv) : 0;
 		return 0;
 	default:
 		return -EINVAL;
@@ -182,13 +198,74 @@ static int mp2650_update_bits(struct i2c_client *client, u8 reg, u8 mask, u8 val
 	return i2c_smbus_write_byte_data(client, reg, next);
 }
 
+static int mp2650_set_iin_ramp(struct oplus_mp2650 *mp, int target_ma)
+{
+	int cur_reg, cur_ma, step_ma, ret = 0;
+
+	cur_reg = i2c_smbus_read_byte_data(mp->client, MP2650_REG_IINLIM1);
+	if (cur_reg < 0)
+		return cur_reg;
+	cur_ma = (cur_reg & MP2650_IINLIM_MASK) * MP2650_IINLIM_STEP_MA;
+
+	if (target_ma > cur_ma) {
+		for (step_ma = max(cur_ma + 500, 1000); step_ma < target_ma;
+		     step_ma += 500) {
+			u8 reg = step_ma / MP2650_IINLIM_STEP_MA;
+
+			ret = mp2650_update_bits(mp->client, MP2650_REG_IINLIM1,
+						 MP2650_IINLIM_MASK, reg);
+			if (!ret)
+				ret = mp2650_update_bits(mp->client,
+							 MP2650_REG_IINLIM2,
+							 MP2650_IINLIM_MASK,
+							 reg);
+			if (ret)
+				return ret;
+			msleep(25);
+		}
+	}
+
+	{
+		u8 reg = target_ma / MP2650_IINLIM_STEP_MA;
+
+		ret = mp2650_update_bits(mp->client, MP2650_REG_IINLIM1,
+					 MP2650_IINLIM_MASK, reg);
+		if (!ret)
+			ret = mp2650_update_bits(mp->client, MP2650_REG_IINLIM2,
+						 MP2650_IINLIM_MASK, reg);
+	}
+	return ret;
+}
+
+static bool mp2650_is_pd_type(int type)
+{
+	switch (type) {
+	case POWER_SUPPLY_USB_TYPE_PD:
+	case POWER_SUPPLY_USB_TYPE_PD_DRP:
+	case POWER_SUPPLY_USB_TYPE_PD_PPS:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static int mp2650_round_50(int ma)
+{
+	return (ma / 50) * 50;
+}
+
 static void mp2650_select_limits(struct oplus_mp2650 *mp,
 				 int *iin_ma, int *ichg_ma, int *chg_en)
 {
 	struct oplus_bq27541_data bq;
 	union power_supply_propval val;
-	int usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
-	int online = 0;
+	int usb_online = 0, usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	int pd_online = 0, pd_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	int pd_vmax_uv = 0, pd_imax_ua = 0;
+	int online, vbus_max_uv = 0, ibus_max_ua = 0;
+	int pack_mv = 7600, cell_mv = 3800;
+	bool bq_ok, is_ac = false, is_pd_src = false;
+	int budget_ma, max_ichg_ma;
 
 	*iin_ma = 500;
 	*ichg_ma = 500;
@@ -201,26 +278,101 @@ static void mp2650_select_limits(struct oplus_mp2650 *mp,
 			mp->usb_psy = psy;
 	}
 
+	if (!mp->pd_psy) {
+		struct power_supply *psy = power_supply_get_by_reference(
+			dev_fwnode(&mp->client->dev), "oplus,pd-supply");
+		if (IS_ERR_OR_NULL(psy))
+			psy = power_supply_get_by_name("tcpm-source-psy-mt6360-tcpc.7.auto");
+		if (!IS_ERR_OR_NULL(psy))
+			mp->pd_psy = psy;
+	}
+
 	if (mp->usb_psy) {
 		if (!power_supply_get_property(mp->usb_psy,
 					       POWER_SUPPLY_PROP_ONLINE, &val))
-			online = val.intval;
+			usb_online = val.intval;
 		if (!power_supply_get_property(mp->usb_psy,
 					       POWER_SUPPLY_PROP_USB_TYPE, &val))
 			usb_type = val.intval;
 	}
 
+	if (mp->pd_psy) {
+		if (!power_supply_get_property(mp->pd_psy,
+					       POWER_SUPPLY_PROP_ONLINE, &val))
+			pd_online = val.intval;
+		if (!power_supply_get_property(mp->pd_psy,
+					       POWER_SUPPLY_PROP_USB_TYPE, &val))
+			pd_type = val.intval;
+		if (!power_supply_get_property(mp->pd_psy,
+					       POWER_SUPPLY_PROP_VOLTAGE_MAX, &val))
+			pd_vmax_uv = val.intval;
+		if (!power_supply_get_property(mp->pd_psy,
+					       POWER_SUPPLY_PROP_CURRENT_MAX, &val))
+			pd_imax_ua = val.intval;
+	}
+
+	online = usb_online || pd_online;
+
+	if (pd_online && (mp2650_is_pd_type(pd_type) ||
+			  (pd_type == POWER_SUPPLY_USB_TYPE_C &&
+			   pd_imax_ua >= 1500000))) {
+		is_pd_src = mp2650_is_pd_type(pd_type);
+		vbus_max_uv = max(pd_vmax_uv, 5000000);
+		ibus_max_ua = (pd_imax_ua > 0) ? pd_imax_ua : 500000;
+		is_ac = is_pd_src || ibus_max_ua >= 2000000 ||
+			usb_type == POWER_SUPPLY_USB_TYPE_DCP;
+	} else if (online) {
+		vbus_max_uv = 5000000;
+		switch (usb_type) {
+		case POWER_SUPPLY_USB_TYPE_DCP:
+			ibus_max_ua = 2000000;
+			is_ac = true;
+			break;
+		case POWER_SUPPLY_USB_TYPE_CDP:
+			ibus_max_ua = 1500000;
+			break;
+		case POWER_SUPPLY_USB_TYPE_SDP:
+		default:
+			ibus_max_ua = 500000;
+			break;
+		}
+	}
+
 	if (online != READ_ONCE(mp->online) ||
-	    usb_type != READ_ONCE(mp->usb_type)) {
+	    usb_type != READ_ONCE(mp->usb_type) ||
+	    pd_online != READ_ONCE(mp->pd_online) ||
+	    pd_type != READ_ONCE(mp->pd_type) ||
+	    vbus_max_uv != READ_ONCE(mp->vbus_max_uv) ||
+	    ibus_max_ua != READ_ONCE(mp->ibus_max_ua) ||
+	    is_ac != READ_ONCE(mp->is_ac)) {
 		WRITE_ONCE(mp->online, online);
 		WRITE_ONCE(mp->usb_type, usb_type);
+		WRITE_ONCE(mp->pd_online, pd_online);
+		WRITE_ONCE(mp->pd_type, pd_type);
+		WRITE_ONCE(mp->vbus_max_uv, vbus_max_uv);
+		WRITE_ONCE(mp->ibus_max_ua, ibus_max_ua);
+		WRITE_ONCE(mp->is_ac, is_ac);
 		if (mp->ac_mirror)
 			power_supply_changed(mp->ac_mirror);
 		if (mp->usb_mirror)
 			power_supply_changed(mp->usb_mirror);
+		if (!mp->fg_psy) {
+			struct power_supply *fg = power_supply_get_by_name("mt6359_fg");
+
+			if (!IS_ERR_OR_NULL(fg))
+				mp->fg_psy = fg;
+		}
+		if (mp->fg_psy)
+			power_supply_changed(mp->fg_psy);
 	}
 
-	if (!oplus_bq27541_ro_read(&bq) && bq.temp_valid) {
+	bq_ok = !oplus_bq27541_ro_read(&bq);
+	if (bq_ok && bq.volt_uv > 0) {
+		cell_mv = bq.volt_uv / 1000;
+		pack_mv = clamp(cell_mv * 2, 7000, 8800);
+	}
+
+	if (bq_ok && bq.temp_valid) {
 		if (bq.temp_dc < 0 || bq.temp_dc > 520) {
 			*chg_en = 0;
 			*ichg_ma = 300;
@@ -233,7 +385,7 @@ static void mp2650_select_limits(struct oplus_mp2650 *mp,
 			return;
 		}
 		if (bq.temp_dc >= 440) {
-			*iin_ma = 1000;
+			*iin_ma = min(max(ibus_max_ua / 1000, 500), 1000);
 			*ichg_ma = 550;
 			return;
 		}
@@ -245,21 +397,21 @@ static void mp2650_select_limits(struct oplus_mp2650 *mp,
 		return;
 	}
 
-	switch (usb_type) {
-	case POWER_SUPPLY_USB_TYPE_DCP:
-		*iin_ma = 2000;
-		*ichg_ma = 1000;
-		break;
-	case POWER_SUPPLY_USB_TYPE_CDP:
-		*iin_ma = 1500;
-		*ichg_ma = 1000;
-		break;
-	case POWER_SUPPLY_USB_TYPE_SDP:
-	default:
-		*iin_ma = 500;
-		*ichg_ma = 500;
-		break;
-	}
+	/* Cap input current at vendor 20684 PD/QC limit (2000 mA). */
+	*iin_ma = mp2650_round_50(clamp(ibus_max_ua / 1000, 500, 2000));
+
+	/* Match vendor oppo6785_20684_charger.dtsi:
+	 *   9V PD (soc < 80% and cell < 4320 mV): up to 2000 mA into 2S pack (~16 W)
+	 *   5V wall / taper:                      up to 1000 mA into 2S pack (~8 W)
+	 */
+	if (vbus_max_uv >= 8500000 && (!bq_ok || (bq.soc < 80 && cell_mv < 4320)))
+		max_ichg_ma = 2000;
+	else
+		max_ichg_ma = 1000;
+
+	/* Estimate safe 2S charge current at ~85% buck-boost efficiency. */
+	budget_ma = (((vbus_max_uv / 1000) * (*iin_ma)) / 100 * 85) / pack_mv;
+	*ichg_ma = mp2650_round_50(clamp(min(budget_ma, max_ichg_ma), 500, max_ichg_ma));
 }
 
 static void mp2650_work(struct work_struct *work)
@@ -273,17 +425,12 @@ static void mp2650_work(struct work_struct *work)
 
 	if (iin_ma != mp->last_iin_ma || ichg_ma != mp->last_ichg_ma ||
 	    chg_en != mp->last_en) {
-		u8 iin_reg = iin_ma / MP2650_IINLIM_STEP_MA;
 		u8 ichg_reg = ichg_ma / MP2650_ICHG_STEP_MA;
 
 		ret = mp2650_update_bits(mp->client, MP2650_REG_TIMER,
 					 MP2650_WDT_MASK, 0);
 		if (!ret)
-			ret = mp2650_update_bits(mp->client, MP2650_REG_IINLIM1,
-						 MP2650_IINLIM_MASK, iin_reg);
-		if (!ret)
-			ret = mp2650_update_bits(mp->client, MP2650_REG_IINLIM2,
-						 MP2650_IINLIM_MASK, iin_reg);
+			ret = mp2650_set_iin_ramp(mp, iin_ma);
 		if (!ret)
 			ret = mp2650_update_bits(mp->client, MP2650_REG_ICHG,
 						 0xff, ichg_reg);
@@ -299,14 +446,71 @@ static void mp2650_work(struct work_struct *work)
 			mp->last_ichg_ma = ichg_ma;
 			mp->last_en = chg_en;
 			dev_info(&mp->client->dev,
-				 "mp2650 set iin=%dmA ichg=%dmA chg_en=%d st=%02x flt=%02x\n",
-				 iin_ma, ichg_ma, chg_en,
+				 "mp2650 set iin=%dmA ichg=%dmA chg_en=%d ac=%d vbus=%dmV ibus=%dmA st=%02x flt=%02x\n",
+				 iin_ma, ichg_ma, chg_en, READ_ONCE(mp->is_ac),
+				 READ_ONCE(mp->vbus_max_uv) / 1000,
+				 READ_ONCE(mp->ibus_max_ua) / 1000,
 				 i2c_smbus_read_byte_data(mp->client, MP2650_REG_STATUS),
 				 i2c_smbus_read_byte_data(mp->client, MP2650_REG_FAULT));
 		}
 	}
 
 	schedule_delayed_work(&mp->work, msecs_to_jiffies(MP2650_POLL_MS));
+}
+
+static ssize_t debug_info_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct oplus_mp2650 *mp = dev_get_drvdata(dev);
+	struct i2c_client *c = mp->client;
+	int vl = i2c_smbus_read_byte_data(c, MP2650_REG_VBUS_L);
+	int vh = i2c_smbus_read_byte_data(c, MP2650_REG_VBUS_H);
+	int il = i2c_smbus_read_byte_data(c, MP2650_REG_IBUS_L);
+	int ih = i2c_smbus_read_byte_data(c, MP2650_REG_IBUS_H);
+	int vbus_adc = (vl >= 0 && vh >= 0) ? (vh * 100 + (vl >> 6) * 25) : -1;
+	int ibus_adc = (il >= 0 && ih >= 0) ? (ih * 25 + ((il >> 6) * 25) / 4) : -1;
+
+	return sysfs_emit(buf,
+		"online=%d ac=%d usb_type=%d pd_online=%d pd_type=%d vmax=%dmV imax=%dmA "
+		"iin=%dmA ichg=%dmA en=%d vbus_adc=%dmV ibus_adc=%dmA "
+		"r00=%02x r01=%02x r02=%02x r04=%02x r08=%02x r09=%02x r0f=%02x r13=%02x r14=%02x\n",
+		READ_ONCE(mp->online), READ_ONCE(mp->is_ac),
+		READ_ONCE(mp->usb_type), READ_ONCE(mp->pd_online),
+		READ_ONCE(mp->pd_type), READ_ONCE(mp->vbus_max_uv) / 1000,
+		READ_ONCE(mp->ibus_max_ua) / 1000, mp->last_iin_ma,
+		mp->last_ichg_ma, mp->last_en, vbus_adc, ibus_adc,
+		i2c_smbus_read_byte_data(c, MP2650_REG_IINLIM1),
+		i2c_smbus_read_byte_data(c, MP2650_REG_VINDPM),
+		i2c_smbus_read_byte_data(c, MP2650_REG_ICHG),
+		i2c_smbus_read_byte_data(c, MP2650_REG_VREG),
+		i2c_smbus_read_byte_data(c, MP2650_REG_CTRL),
+		i2c_smbus_read_byte_data(c, MP2650_REG_TIMER),
+		i2c_smbus_read_byte_data(c, MP2650_REG_IINLIM2),
+		i2c_smbus_read_byte_data(c, MP2650_REG_STATUS),
+		i2c_smbus_read_byte_data(c, MP2650_REG_FAULT));
+}
+static DEVICE_ATTR_RO(debug_info);
+
+static struct attribute *mp2650_attrs[] = {
+	&dev_attr_debug_info.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(mp2650);
+
+static int mp2650_psy_notifier(struct notifier_block *nb,
+			       unsigned long event, void *data)
+{
+	struct oplus_mp2650 *mp = container_of(nb, struct oplus_mp2650, psy_nb);
+	struct power_supply *psy = data;
+
+	if (event != PSY_EVENT_PROP_CHANGED || !psy)
+		return NOTIFY_DONE;
+	if (psy == mp->usb_psy || psy == mp->pd_psy ||
+	    (psy->desc && psy->desc->name &&
+	     (!strcmp(psy->desc->name, "mt6360-chg.4.auto") ||
+	      !strcmp(psy->desc->name, "tcpm-source-psy-mt6360-tcpc.7.auto"))))
+		mod_delayed_work(system_wq, &mp->work, msecs_to_jiffies(20));
+	return NOTIFY_OK;
 }
 
 static int oplus_mp2650_probe(struct i2c_client *client)
@@ -330,12 +534,16 @@ static int oplus_mp2650_probe(struct i2c_client *client)
 	mp->last_en = -1;
 	mp->online = -1;
 	mp->usb_type = -1;
+	mp->pd_online = -1;
+	mp->pd_type = -1;
 	i2c_set_clientdata(client, mp);
 	INIT_DELAYED_WORK(&mp->work, mp2650_work);
 	mp2650_register_mirrors(mp);
+	mp->psy_nb.notifier_call = mp2650_psy_notifier;
+	power_supply_reg_notifier(&mp->psy_nb);
 
 	dev_info(&client->dev, "mp2650 ready (st=%02x flt=%02x)\n", st, flt);
-	schedule_delayed_work(&mp->work, msecs_to_jiffies(2000));
+	schedule_delayed_work(&mp->work, msecs_to_jiffies(200));
 	return 0;
 }
 
@@ -343,8 +551,13 @@ static void oplus_mp2650_remove(struct i2c_client *client)
 {
 	struct oplus_mp2650 *mp = i2c_get_clientdata(client);
 
+	power_supply_unreg_notifier(&mp->psy_nb);
 	cancel_delayed_work_sync(&mp->work);
 	mp2650_unregister_mirrors(mp);
+	if (mp->fg_psy)
+		power_supply_put(mp->fg_psy);
+	if (mp->pd_psy)
+		power_supply_put(mp->pd_psy);
 	if (mp->usb_psy)
 		power_supply_put(mp->usb_psy);
 }
@@ -365,6 +578,7 @@ static struct i2c_driver oplus_mp2650_driver = {
 	.driver = {
 		.name = "oplus-mp2650",
 		.of_match_table = oplus_mp2650_of_match,
+		.dev_groups = mp2650_groups,
 	},
 	.probe = oplus_mp2650_probe,
 	.remove = oplus_mp2650_remove,

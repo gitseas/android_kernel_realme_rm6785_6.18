@@ -135,4 +135,11 @@ config MALI_REAL_HW
 	depends on MALI_MIDGARD
 	default y
 
+config RM6785_SCP
+	bool "RM6785 LK-preloaded MT6785 SCP (CM4) driver"
+	depends on ARCH_MEDIATEK && ARM64
+	help
+	  Minimal driver for the LK-preloaded MediaTek MT6785 SCP (CM4)
+	  coprocessor on Realme RM6785 (4.19 cm4 ABI) for sensorhub IPIs.
+
 endmenu

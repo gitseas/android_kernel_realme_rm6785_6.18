@@ -1,0 +1,15 @@
+config MTK_LENS_RM6785
+	bool "MediaTek MT6785 AF lens driver (RM6785)"
+	depends on I2C && MTK_IMGSENSOR_RM6785
+	select MTK_LENS_BU64253AF_SUPPORT
+	select MTK_LENS_FP5516AF_SUPPORT
+	help
+	  Port of the 4.19 MediaTek MAINAF lens driver (BU64253AF/FP5516AF).
+
+config MTK_LENS_BU64253AF_SUPPORT
+	bool
+	default n
+
+config MTK_LENS_FP5516AF_SUPPORT
+	bool
+	default n

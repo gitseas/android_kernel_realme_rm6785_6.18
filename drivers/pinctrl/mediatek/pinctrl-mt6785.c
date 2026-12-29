@@ -954,6 +954,19 @@ static const char *const mt6785_pinctrl_register_base_names[] = {
 	"base", "rm", "br", "bl", "lb", "rt", "lt", "tl",
 };
 
+/* Stock 4.19 DTBO overrides camera MCLK states with raw 0..3 DRV_GRP4 enums
+ * (2/4/6/8 mA) instead of mA values expected by mtk_pinconf_drive_set_rev1().
+ */
+static int mt6785_pinconf_drive_set(struct mtk_pinctrl *hw,
+				    const struct mtk_pin_desc *desc, u32 arg)
+{
+	if (arg <= 3 && (desc->number == 116 || desc->number == 117 ||
+			 desc->number == 120 || desc->number == 121 ||
+			 desc->number == 196))
+		arg = (arg + 1) * 2;
+	return mtk_pinconf_drive_set_rev1(hw, desc, arg);
+}
+
 static const struct mtk_pin_soc mt6785_data = {
 	.reg_cal = mt6785_reg_cals,
 	.pins = mtk_pins_mt6785,
@@ -969,7 +982,7 @@ static const struct mtk_pin_soc mt6785_data = {
 
 	.bias_set_combo = mtk_pinconf_bias_set_combo,
 	.bias_get_combo = mtk_pinconf_bias_get_combo,
-	.drive_set = mtk_pinconf_drive_set_rev1,
+	.drive_set = mt6785_pinconf_drive_set,
 	.drive_get = mtk_pinconf_drive_get_rev1,
 	.adv_pull_set = mtk_pinconf_adv_pull_set,
 	.adv_pull_get = mtk_pinconf_adv_pull_get,

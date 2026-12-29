@@ -27,3 +27,10 @@ source "drivers/misc/mediatek/connectivity/Kconfig"
 source "drivers/misc/mediatek/btif/Kconfig"
 
 endif # MTK_WMT_FWPORT
+
+source "drivers/misc/mediatek/camera_ldo/Kconfig"
+source "drivers/misc/mediatek/imgsensor/Kconfig"
+source "drivers/misc/mediatek/cam_cal/Kconfig"
+source "drivers/misc/mediatek/lens/Kconfig"
+source "drivers/misc/mediatek/cameraisp/Kconfig"
+source "drivers/misc/mediatek/sensors/Kconfig"

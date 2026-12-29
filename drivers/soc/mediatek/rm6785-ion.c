@@ -4,6 +4,7 @@
  * SYNC, HEAP_QUERY) so vendor allocator/surfaceflinger/composer can open
  * /dev/ion and allocate mappable dma-buf buffers on Linux 7.3.10.
  */
+#include <linux/debugfs.h>
 #include <linux/dma-buf.h>
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -264,16 +265,32 @@ struct bg_ion_buf {
 
 static LIST_HEAD(g_uncached_bufs);
 static DEFINE_MUTEX(g_uncached_lock);
+static u32 g_flush_max_kb = 256;
 
 void bg_ion_flush_uncached_buffers(void)
 {
 	struct bg_ion_buf *buf;
-	unsigned int i, cnt = 0;
+	unsigned int i, cnt = 0, uncached = 0, skipped_big = 0;
+	size_t max_bytes = (size_t)READ_ONCE(g_flush_max_kb) * 1024UL;
+	size_t max_big = 0;
 
-	mutex_lock(&g_uncached_lock);
+	if (!max_bytes)
+		return;
+	if (!mutex_trylock(&g_uncached_lock))
+		return;
 	list_for_each_entry(buf, &g_uncached_bufs, uncached_node) {
-		if (!READ_ONCE(buf->m4u_mapped) && buf->cached)
+		if (!READ_ONCE(buf->m4u_mapped))
 			continue;
+		if (!buf->cached) {
+			uncached++;
+			continue;
+		}
+		if (buf->size > max_bytes) {
+			skipped_big++;
+			if (buf->size > max_big)
+				max_big = buf->size;
+			continue;
+		}
 		for (i = 0; i < buf->nr_pages; i++) {
 			unsigned long va = (unsigned long)page_address(buf->pages[i]);
 
@@ -282,14 +299,90 @@ void bg_ion_flush_uncached_buffers(void)
 		cnt++;
 	}
 	mutex_unlock(&g_uncached_lock);
-	pr_info_once("begonia-ion: CMDQ pre-flush synced %u buffers\n", cnt);
+	pr_info_once("begonia-ion: CMDQ pre-flush synced %u cached m4u bufs (skipped %u WC, %u >%uKB max=%zu)\n",
+		     cnt, uncached, skipped_big, READ_ONCE(g_flush_max_kb), max_big);
 }
 EXPORT_SYMBOL(bg_ion_flush_uncached_buffers);
+
+struct bg_ion_handle {
+	struct dma_buf *dmabuf;
+	int ref;
+};
 
 struct bg_ion_client {
 	struct mutex lock;
 	struct idr handles;
 };
+
+static struct dma_buf *bg_ion_get_handle_dmabuf(struct bg_ion_client *client,
+						int handle)
+{
+	struct bg_ion_handle *h;
+	struct dma_buf *dmabuf = NULL;
+
+	mutex_lock(&client->lock);
+	h = idr_find(&client->handles, handle);
+	if (h && h->dmabuf) {
+		dmabuf = h->dmabuf;
+		get_dma_buf(dmabuf);
+	}
+	mutex_unlock(&client->lock);
+	return dmabuf;
+}
+
+static int bg_ion_add_handle(struct bg_ion_client *client,
+			     struct dma_buf *dmabuf, bool dedup)
+{
+	struct bg_ion_handle *h;
+	int id;
+
+	mutex_lock(&client->lock);
+	if (dedup) {
+		idr_for_each_entry(&client->handles, h, id) {
+			if (h->dmabuf == dmabuf) {
+				h->ref++;
+				mutex_unlock(&client->lock);
+				/* Caller holds an extra dma_buf ref from dma_buf_get. */
+				dma_buf_put(dmabuf);
+				return id;
+			}
+		}
+	}
+	h = kmalloc(sizeof(*h), GFP_KERNEL);
+	if (!h) {
+		mutex_unlock(&client->lock);
+		return -ENOMEM;
+	}
+	h->dmabuf = dmabuf;
+	h->ref = 1;
+	id = idr_alloc(&client->handles, h, 1, 0, GFP_KERNEL);
+	mutex_unlock(&client->lock);
+	if (id < 0)
+		kfree(h);
+	return id;
+}
+
+static int bg_ion_put_handle(struct bg_ion_client *client, int handle)
+{
+	struct bg_ion_handle *h;
+	struct dma_buf *dmabuf = NULL;
+
+	mutex_lock(&client->lock);
+	h = idr_find(&client->handles, handle);
+	if (!h) {
+		mutex_unlock(&client->lock);
+		return -EINVAL;
+	}
+	if (--h->ref <= 0) {
+		idr_remove(&client->handles, handle);
+		dmabuf = h->dmabuf;
+		kfree(h);
+	}
+	mutex_unlock(&client->lock);
+	if (dmabuf)
+		dma_buf_put(dmabuf);
+	return 0;
+}
 
 static struct sg_table *bg_ion_map_dma_buf(struct dma_buf_attachment *att,
 					   enum dma_data_direction dir)
@@ -360,6 +453,8 @@ static int bg_ion_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
 
 	if (pgoff >= buf->nr_pages || (left >> PAGE_SHIFT) > buf->nr_pages - pgoff)
 		return -EINVAL;
+	if (!buf->cached)
+		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
 	for (i = pgoff; left > 0 && i < buf->nr_pages; i++) {
 		int ret = vm_insert_page(vma, addr, buf->pages[i]);
 
@@ -559,13 +654,15 @@ static int bg_ion_open(struct inode *inode, struct file *file)
 static int bg_ion_release_client(struct inode *inode, struct file *file)
 {
 	struct bg_ion_client *client = file->private_data;
-	struct dma_buf *dmabuf;
+	struct bg_ion_handle *h;
 	int id;
 
 	mutex_lock(&client->lock);
-	idr_for_each_entry(&client->handles, dmabuf, id) {
+	idr_for_each_entry(&client->handles, h, id) {
 		idr_remove(&client->handles, id);
-		dma_buf_put(dmabuf);
+		if (h->dmabuf)
+			dma_buf_put(h->dmabuf);
+		kfree(h);
 	}
 	mutex_unlock(&client->lock);
 	idr_destroy(&client->handles);
@@ -607,19 +704,14 @@ static long bg_ion_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		dmabuf = bg_ion_alloc_dmabuf(data.len, data.flags);
 		if (IS_ERR(dmabuf))
 			return PTR_ERR(dmabuf);
-		mutex_lock(&client->lock);
-		id = idr_alloc(&client->handles, dmabuf, 1, 0, GFP_KERNEL);
-		mutex_unlock(&client->lock);
+		id = bg_ion_add_handle(client, dmabuf, false);
 		if (id < 0) {
 			dma_buf_put(dmabuf);
 			return id;
 		}
 		data.handle = id;
 		if (copy_to_user(uarg, &data, sizeof(data))) {
-			mutex_lock(&client->lock);
-			idr_remove(&client->handles, id);
-			mutex_unlock(&client->lock);
-			dma_buf_put(dmabuf);
+			bg_ion_put_handle(client, id);
 			return -EFAULT;
 		}
 		return 0;
@@ -634,19 +726,14 @@ static long bg_ion_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		dmabuf = bg_ion_alloc_dmabuf(data.len, data.flags);
 		if (IS_ERR(dmabuf))
 			return PTR_ERR(dmabuf);
-		mutex_lock(&client->lock);
-		id = idr_alloc(&client->handles, dmabuf, 1, 0, GFP_KERNEL);
-		mutex_unlock(&client->lock);
+		id = bg_ion_add_handle(client, dmabuf, false);
 		if (id < 0) {
 			dma_buf_put(dmabuf);
 			return id;
 		}
 		data.handle = id;
 		if (copy_to_user(uarg, &data, sizeof(data))) {
-			mutex_lock(&client->lock);
-			idr_remove(&client->handles, id);
-			mutex_unlock(&client->lock);
-			dma_buf_put(dmabuf);
+			bg_ion_put_handle(client, id);
 			return -EFAULT;
 		}
 		return 0;
@@ -673,17 +760,10 @@ static long bg_ion_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	}
 	case ION_IOC_FREE: {
 		struct ion_handle_data data;
-		struct dma_buf *dmabuf;
 
 		if (copy_from_user(&data, uarg, sizeof(data)))
 			return -EFAULT;
-		mutex_lock(&client->lock);
-		dmabuf = idr_remove(&client->handles, data.handle);
-		mutex_unlock(&client->lock);
-		if (!dmabuf)
-			return -EINVAL;
-		dma_buf_put(dmabuf);
-		return 0;
+		return bg_ion_put_handle(client, data.handle);
 	}
 	case ION_IOC_MAP:
 	case ION_IOC_SHARE: {
@@ -693,11 +773,7 @@ static long bg_ion_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 		if (copy_from_user(&data, uarg, sizeof(data)))
 			return -EFAULT;
-		mutex_lock(&client->lock);
-		dmabuf = idr_find(&client->handles, data.handle);
-		if (dmabuf)
-			get_dma_buf(dmabuf);
-		mutex_unlock(&client->lock);
+		dmabuf = bg_ion_get_handle_dmabuf(client, data.handle);
 		if (!dmabuf)
 			return -EINVAL;
 		fd = dma_buf_fd(dmabuf, O_CLOEXEC);
@@ -720,19 +796,14 @@ static long bg_ion_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		dmabuf = dma_buf_get(data.fd);
 		if (IS_ERR(dmabuf))
 			return PTR_ERR(dmabuf);
-		mutex_lock(&client->lock);
-		id = idr_alloc(&client->handles, dmabuf, 1, 0, GFP_KERNEL);
-		mutex_unlock(&client->lock);
+		id = bg_ion_add_handle(client, dmabuf, true);
 		if (id < 0) {
 			dma_buf_put(dmabuf);
 			return id;
 		}
 		data.handle = id;
 		if (copy_to_user(uarg, &data, sizeof(data))) {
-			mutex_lock(&client->lock);
-			idr_remove(&client->handles, id);
-			mutex_unlock(&client->lock);
-			dma_buf_put(dmabuf);
+			bg_ion_put_handle(client, id);
 			return -EFAULT;
 		}
 		return 0;
@@ -791,12 +862,8 @@ static long bg_ion_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 				return -EFAULT;
 
 			if (sdata.sys_cmd == BG_ION_SYS_GET_PHYS) {
-				mutex_lock(&client->lock);
-				dmabuf = idr_find(&client->handles,
-						  sdata.get_phys_param.handle);
-				if (dmabuf)
-					get_dma_buf(dmabuf);
-				mutex_unlock(&client->lock);
+				dmabuf = bg_ion_get_handle_dmabuf(client,
+							sdata.get_phys_param.handle);
 				if (!dmabuf || dmabuf->ops != &bg_ion_dmabuf_ops) {
 					if (dmabuf)
 						dma_buf_put(dmabuf);
@@ -839,9 +906,12 @@ static long bg_ion_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 				int id;
 
 				if (sdata.cache_sync_param.sync_type >= BG_ION_CACHE_CLEAN_ALL) {
+					struct bg_ion_handle *h;
+
 					mutex_lock(&client->lock);
-					idr_for_each_entry(&client->handles, dmabuf, id) {
-						if (dmabuf->ops != &bg_ion_dmabuf_ops)
+					idr_for_each_entry(&client->handles, h, id) {
+						dmabuf = h->dmabuf;
+						if (!dmabuf || dmabuf->ops != &bg_ion_dmabuf_ops)
 							continue;
 						buf = dmabuf->priv;
 						for (i = 0; i < buf->nr_pages; i++) {
@@ -853,12 +923,8 @@ static long bg_ion_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 					mutex_unlock(&client->lock);
 					return 0;
 				}
-				mutex_lock(&client->lock);
-				dmabuf = idr_find(&client->handles,
-						  sdata.cache_sync_param.handle);
-				if (dmabuf)
-					get_dma_buf(dmabuf);
-				mutex_unlock(&client->lock);
+				dmabuf = bg_ion_get_handle_dmabuf(client,
+							sdata.cache_sync_param.handle);
 				if (dmabuf && dmabuf->ops == &bg_ion_dmabuf_ops) {
 					buf = dmabuf->priv;
 					for (i = 0; i < buf->nr_pages; i++) {
@@ -877,12 +943,8 @@ static long bg_ion_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			} else if (sdata.sys_cmd == BG_ION_SYS_DMA_OP) {
 				unsigned int i;
 
-				mutex_lock(&client->lock);
-				dmabuf = idr_find(&client->handles,
-						  sdata.dma_param.handle);
-				if (dmabuf)
-					get_dma_buf(dmabuf);
-				mutex_unlock(&client->lock);
+				dmabuf = bg_ion_get_handle_dmabuf(client,
+							sdata.dma_param.handle);
 				if (dmabuf && dmabuf->ops == &bg_ion_dmabuf_ops) {
 					buf = dmabuf->priv;
 					for (i = 0; i < buf->nr_pages; i++) {
@@ -908,12 +970,8 @@ static long bg_ion_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 			if (mdata.mm_cmd == BG_ION_MM_CONFIG_BUFFER ||
 			    mdata.mm_cmd == BG_ION_MM_CONFIG_BUFFER_EXT) {
-				mutex_lock(&client->lock);
-				dmabuf = idr_find(&client->handles,
-						  mdata.config_buffer_param.handle);
-				if (dmabuf)
-					get_dma_buf(dmabuf);
-				mutex_unlock(&client->lock);
+				dmabuf = bg_ion_get_handle_dmabuf(client,
+							mdata.config_buffer_param.handle);
 				if (dmabuf && dmabuf->ops == &bg_ion_dmabuf_ops) {
 					buf = dmabuf->priv;
 					mutex_lock(&buf->mva_lock);
@@ -927,12 +985,8 @@ static long bg_ion_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 				return 0;
 			} else if (mdata.mm_cmd == BG_ION_MM_GET_IOVA ||
 				   mdata.mm_cmd == BG_ION_MM_GET_IOVA_EXT) {
-				mutex_lock(&client->lock);
-				dmabuf = idr_find(&client->handles,
-						  mdata.get_phys_param.handle);
-				if (dmabuf)
-					get_dma_buf(dmabuf);
-				mutex_unlock(&client->lock);
+				dmabuf = bg_ion_get_handle_dmabuf(client,
+							mdata.get_phys_param.handle);
 				if (!dmabuf || dmabuf->ops != &bg_ion_dmabuf_ops) {
 					if (dmabuf)
 						dma_buf_put(dmabuf);
@@ -1004,8 +1058,42 @@ static struct miscdevice bg_ion_misc = {
 	.fops	= &bg_ion_fops,
 };
 
+#include <linux/seq_file.h>
+
+static int bg_ion_dbg_show(struct seq_file *m, void *v)
+{
+	struct bg_ion_buf *buf;
+	unsigned int total = 0, cached = 0, uncached = 0;
+	size_t total_kb = 0, flush_kb = 0;
+	size_t max_bytes = (size_t)READ_ONCE(g_flush_max_kb) * 1024UL;
+
+	seq_printf(m, "flush_max_kb=%u\n", READ_ONCE(g_flush_max_kb));
+	mutex_lock(&g_uncached_lock);
+	list_for_each_entry(buf, &g_uncached_bufs, uncached_node) {
+		total++;
+		total_kb += buf->size >> 10;
+		if (buf->cached)
+			cached++;
+		else
+			uncached++;
+		if (buf->m4u_mapped && buf->cached && buf->size <= max_bytes)
+			flush_kb += buf->size >> 10;
+		if (buf->m4u_mapped)
+			seq_printf(m, "mod=%d cached=%d kb=%zu mva=%#x\n",
+				   buf->m4u_module_id, buf->cached,
+				   buf->size >> 10, buf->mva);
+	}
+	mutex_unlock(&g_uncached_lock);
+	seq_printf(m, "SUMMARY total=%u cached=%u uncached=%u total_kb=%zu flushed_per_kick_kb=%zu\n",
+		   total, cached, uncached, total_kb, flush_kb);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(bg_ion_dbg);
+
 static int __init begonia_ion_init(void)
 {
+	debugfs_create_u32("begonia_ion_flush_max_kb", 0644, NULL, &g_flush_max_kb);
+	debugfs_create_file("begonia_ion", 0444, NULL, NULL, &bg_ion_dbg_fops);
 	return misc_register(&bg_ion_misc);
 }
 device_initcall(begonia_ion_init);

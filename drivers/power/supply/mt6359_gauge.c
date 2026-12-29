@@ -314,14 +314,28 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 		case POWER_SUPPLY_PROP_PRESENT:
 			val->intval = 1;
 			return 0;
+		case POWER_SUPPLY_PROP_HEALTH:
+			if (bq.temp_valid && bq.temp_dc >= 550)
+				val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
+			else if (bq.temp_valid && bq.temp_dc <= 0)
+				val->intval = POWER_SUPPLY_HEALTH_COLD;
+			else
+				val->intval = POWER_SUPPLY_HEALTH_GOOD;
+			return 0;
 		case POWER_SUPPLY_PROP_STATUS:
 			if (power_supply_am_i_supplied(psy) > 0) {
-				ret = power_supply_get_property_from_supplier(psy,
-							POWER_SUPPLY_PROP_STATUS, val);
-				if (ret || val->intval == POWER_SUPPLY_STATUS_UNKNOWN)
-					val->intval = bq.curr_ua > 20000 ?
-						POWER_SUPPLY_STATUS_CHARGING :
-						POWER_SUPPLY_STATUS_NOT_CHARGING;
+				if (bq.soc >= 100 && bq.curr_ua <= 150000)
+					val->intval = POWER_SUPPLY_STATUS_FULL;
+				else if (bq.curr_ua > 20000)
+					val->intval = POWER_SUPPLY_STATUS_CHARGING;
+				else if (bq.curr_ua < -20000)
+					val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+				else {
+					ret = power_supply_get_property_from_supplier(psy,
+								POWER_SUPPLY_PROP_STATUS, val);
+					if (ret || val->intval == POWER_SUPPLY_STATUS_UNKNOWN)
+						val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+				}
 			} else {
 				val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
 			}
@@ -333,8 +347,10 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 			val->intval = bq.volt_uv;
 			return 0;
 		case POWER_SUPPLY_PROP_CURRENT_NOW:
-		case POWER_SUPPLY_PROP_CURRENT_AVG:
 			val->intval = bq.curr_ua;
+			return 0;
+		case POWER_SUPPLY_PROP_CURRENT_AVG:
+			val->intval = bq.avg_curr_valid ? bq.avg_curr_ua : bq.curr_ua;
 			return 0;
 		case POWER_SUPPLY_PROP_CHARGE_COUNTER:
 			if (bq.rm_valid) {
@@ -345,6 +361,18 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 		case POWER_SUPPLY_PROP_CHARGE_FULL:
 			if (bq.fcc_valid) {
 				val->intval = bq.fcc_uah;
+				return 0;
+			}
+			break;
+		case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+			if (bq.dcap_valid) {
+				val->intval = bq.dcap_uah;
+				return 0;
+			}
+			break;
+		case POWER_SUPPLY_PROP_CYCLE_COUNT:
+			if (bq.cycle_valid) {
+				val->intval = bq.cycle_count;
 				return 0;
 			}
 			break;
@@ -362,6 +390,9 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = 1;
+		return 0;
+	case POWER_SUPPLY_PROP_HEALTH:
+		val->intval = POWER_SUPPLY_HEALTH_GOOD;
 		return 0;
 	case POWER_SUPPLY_PROP_TECHNOLOGY:
 		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
@@ -448,6 +479,12 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
 		val->intval = g->charge_full_uah;
 		return 0;
+	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+		val->intval = (g->batt && g->batt->charge_full_design_uah > 0) ?
+			      g->batt->charge_full_design_uah : g->charge_full_uah;
+		return 0;
+	case POWER_SUPPLY_PROP_CYCLE_COUNT:
+		return -ENODATA;
 	case POWER_SUPPLY_PROP_CURRENT_AVG:
 		/*
 		 * Exactly the vendor's decode (mt6359_gauge_calc.h, mt6359_gauge.c:316-378):
@@ -547,10 +584,13 @@ static enum power_supply_property mt6359_gauge_props[] = {
 	 * it. It returns with OCV anchoring.
 	 */
 	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_TECHNOLOGY,
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_CHARGE_COUNTER,
 	POWER_SUPPLY_PROP_CHARGE_FULL,
+	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+	POWER_SUPPLY_PROP_CYCLE_COUNT,
 	POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_CURRENT_AVG,

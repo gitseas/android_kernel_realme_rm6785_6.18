@@ -2,16 +2,19 @@
 
 #include <linux/bitops.h>
 #include <linux/delay.h>
+#include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/led-class-flash.h>
 #include <linux/led-class-multicolor.h>
+#include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/uaccess.h>
 #include <media/v4l2-flash-led-class.h>
 
 enum {
@@ -864,6 +867,204 @@ static const unsigned char mt6360_torch_map[7] = {
 	1, 3, 5, 7, 9, 11, 13,
 };
 
+/* MediaTek /dev/flashlight compat layer (4.19 ABI backed by leds-mt6360). */
+#define MTK_FLASHLIGHT_MAGIC			'S'
+#define MTK_FLASHLIGHT_PROTOCOL_VERSION		2
+#define MTK_FLASHLIGHT_LEVEL_NUM		32
+#define MTK_FLASHLIGHT_LEVEL_TORCH		16
+#define MTK_FLASHLIGHT_HW_TIMEOUT_MS		400
+
+struct mtk_flashlight_user_arg {
+	int type_id;
+	int ct_id;
+	int arg;
+};
+
+#define MTK_FLASHLIGHTIOC_G_FLASHTYPE		_IOR(MTK_FLASHLIGHT_MAGIC, 25, int)
+#define MTK_FLASHLIGHTIOC_X_SET_DRIVER		_IOWR(MTK_FLASHLIGHT_MAGIC, 30, int)
+#define MTK_FLASH_IOC_SET_TIME_OUT_TIME_MS	_IOR(MTK_FLASHLIGHT_MAGIC, 100, int)
+#define MTK_FLASH_IOC_SET_DUTY			_IOR(MTK_FLASHLIGHT_MAGIC, 110, int)
+#define MTK_FLASH_IOC_SET_ONOFF			_IOR(MTK_FLASHLIGHT_MAGIC, 115, int)
+#define MTK_FLASH_IOC_GET_MAIN_PART_ID		_IOR(MTK_FLASHLIGHT_MAGIC, 155, int)
+#define MTK_FLASH_IOC_GET_SUB_PART_ID		_IOR(MTK_FLASHLIGHT_MAGIC, 160, int)
+#define MTK_FLASH_IOC_GET_MAIN2_PART_ID		_IOR(MTK_FLASHLIGHT_MAGIC, 165, int)
+#define MTK_FLASH_IOC_GET_PART_ID		_IOR(MTK_FLASHLIGHT_MAGIC, 166, int)
+#define MTK_FLASH_IOC_LOW_POWER_DETECT_START	_IOR(MTK_FLASHLIGHT_MAGIC, 175, int)
+#define MTK_FLASH_IOC_LOW_POWER_DETECT_END	_IOR(MTK_FLASHLIGHT_MAGIC, 180, int)
+#define MTK_FLASH_IOC_IS_LOW_POWER		_IOR(MTK_FLASHLIGHT_MAGIC, 182, int)
+#define MTK_FLASH_IOC_GET_PROTOCOL_VERSION	_IOR(MTK_FLASHLIGHT_MAGIC, 190, int)
+#define MTK_FLASH_IOC_IS_CHARGER_READY		_IOR(MTK_FLASHLIGHT_MAGIC, 210, int)
+#define MTK_FLASH_IOC_SET_SCENARIO		_IOWR(MTK_FLASHLIGHT_MAGIC, 215, int)
+#define MTK_FLASH_IOC_IS_HARDWARE_READY		_IOR(MTK_FLASHLIGHT_MAGIC, 220, int)
+#define MTK_FLASH_IOC_GET_DUTY_NUMBER		_IOWR(MTK_FLASHLIGHT_MAGIC, 225, int)
+#define MTK_FLASH_IOC_GET_MAX_TORCH_DUTY	_IOWR(MTK_FLASHLIGHT_MAGIC, 230, int)
+#define MTK_FLASH_IOC_GET_DUTY_CURRENT		_IOWR(MTK_FLASHLIGHT_MAGIC, 235, int)
+#define MTK_FLASH_IOC_GET_HW_TIMEOUT		_IOWR(MTK_FLASHLIGHT_MAGIC, 240, int)
+#define MTK_FLASH_IOC_GET_HW_FAULT		_IOR(MTK_FLASHLIGHT_MAGIC, 250, int)
+#define MTK_FLASH_IOC_GET_HW_FAULT2		_IOR(MTK_FLASHLIGHT_MAGIC, 251, int)
+
+static const int mt6360_fl_current_ma[MTK_FLASHLIGHT_LEVEL_NUM] = {
+	  25,   50,  75, 100, 125, 150, 175,  200,  225,  250,
+	 275,  300, 325, 350, 375, 400, 450,  500,  550,  600,
+	 650,  700, 750, 800, 850, 900, 950, 1000, 1050, 1100,
+	1150, 1200
+};
+
+static DEFINE_MUTEX(mt6360_fl_dev_lock);
+static int mt6360_fl_duty[2] = { 3, 3 };
+static u32 mt6360_fl_timeout_ms[2] = { 400, 400 };
+static bool mt6360_fl_misc_registered;
+
+static struct mt6360_led *mt6360_fl_find_led(struct mt6360_priv *priv, int ct_id)
+{
+	u32 target = (ct_id == 2) ? MT6360_LED_FLASH2 : MT6360_LED_FLASH1;
+	int i;
+
+	for (i = 0; i < priv->leds_count; i++) {
+		if (priv->leds[i].led_no == target)
+			return &priv->leds[i];
+	}
+	return NULL;
+}
+
+static int mt6360_fl_apply(struct mt6360_priv *priv, int ct_id, int on)
+{
+	struct mt6360_led *led = mt6360_fl_find_led(priv, ct_id);
+	int idx = (ct_id == 2) ? 1 : 0;
+	int duty = clamp(mt6360_fl_duty[idx], 0, MTK_FLASHLIGHT_LEVEL_NUM - 1);
+	struct led_classdev_flash *fl;
+
+	if (!led)
+		return -ENODEV;
+	fl = &led->flash;
+
+	if (!on) {
+		mt6360_strobe_set(fl, false);
+		return mt6360_torch_brightness_set(&fl->led_cdev, 0);
+	}
+
+	if (duty < MTK_FLASHLIGHT_LEVEL_TORCH) {
+		u32 b = clamp_t(u32, duty + 1, 1, fl->led_cdev.max_brightness);
+
+		mt6360_strobe_set(fl, false);
+		return mt6360_torch_brightness_set(&fl->led_cdev, b);
+	}
+
+	{
+		u32 ua = clamp_t(u32, mt6360_fl_current_ma[duty] * 1000,
+				 fl->brightness.min, fl->brightness.max);
+		u32 to_us = clamp_t(u32, mt6360_fl_timeout_ms[idx] * 1000,
+				    fl->timeout.min, fl->timeout.max);
+		int ret;
+
+		ret = _mt6360_flash_brightness_set(fl, ua);
+		if (ret)
+			return ret;
+		ret = mt6360_timeout_set(fl, to_us);
+		if (ret)
+			return ret;
+		return mt6360_strobe_set(fl, true);
+	}
+}
+
+static long mt6360_fl_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct mt6360_priv *priv = READ_ONCE(g_mt6360_torch_priv);
+	struct mtk_flashlight_user_arg fl_arg = {};
+	int idx, ret = 0;
+
+	if (!priv)
+		return -ENODEV;
+
+	if (copy_from_user(&fl_arg, (void __user *)arg, sizeof(fl_arg)))
+		return -EFAULT;
+
+	idx = (fl_arg.ct_id == 2) ? 1 : 0;
+
+	switch (cmd) {
+	case MTK_FLASH_IOC_GET_PROTOCOL_VERSION:
+		return MTK_FLASHLIGHT_PROTOCOL_VERSION;
+	case MTK_FLASHLIGHTIOC_G_FLASHTYPE:
+		return 2; /* LED */
+	case MTK_FLASHLIGHTIOC_X_SET_DRIVER:
+	case MTK_FLASH_IOC_SET_SCENARIO:
+	case MTK_FLASH_IOC_LOW_POWER_DETECT_START:
+	case MTK_FLASH_IOC_LOW_POWER_DETECT_END:
+		return 0;
+	case MTK_FLASH_IOC_IS_LOW_POWER:
+	case MTK_FLASH_IOC_GET_HW_FAULT:
+	case MTK_FLASH_IOC_GET_HW_FAULT2:
+		fl_arg.arg = 0;
+		break;
+	case MTK_FLASH_IOC_IS_CHARGER_READY:
+	case MTK_FLASH_IOC_IS_HARDWARE_READY:
+	case MTK_FLASH_IOC_GET_PART_ID:
+	case MTK_FLASH_IOC_GET_MAIN_PART_ID:
+	case MTK_FLASH_IOC_GET_SUB_PART_ID:
+	case MTK_FLASH_IOC_GET_MAIN2_PART_ID:
+		fl_arg.arg = 1;
+		break;
+	case MTK_FLASH_IOC_GET_DUTY_NUMBER:
+		fl_arg.arg = MTK_FLASHLIGHT_LEVEL_NUM;
+		break;
+	case MTK_FLASH_IOC_GET_MAX_TORCH_DUTY:
+		fl_arg.arg = MTK_FLASHLIGHT_LEVEL_TORCH - 1;
+		break;
+	case MTK_FLASH_IOC_GET_HW_TIMEOUT:
+		fl_arg.arg = MTK_FLASHLIGHT_HW_TIMEOUT_MS;
+		break;
+	case MTK_FLASH_IOC_GET_DUTY_CURRENT:
+		fl_arg.arg = mt6360_fl_current_ma[clamp(fl_arg.arg, 0,
+							MTK_FLASHLIGHT_LEVEL_NUM - 1)];
+		break;
+	case MTK_FLASH_IOC_SET_TIME_OUT_TIME_MS:
+		mutex_lock(&mt6360_fl_dev_lock);
+		mt6360_fl_timeout_ms[idx] = fl_arg.arg > 0 ? fl_arg.arg : 400;
+		mutex_unlock(&mt6360_fl_dev_lock);
+		return 0;
+	case MTK_FLASH_IOC_SET_DUTY:
+		mutex_lock(&mt6360_fl_dev_lock);
+		mt6360_fl_duty[idx] = clamp(fl_arg.arg, 0, MTK_FLASHLIGHT_LEVEL_NUM - 1);
+		mutex_unlock(&mt6360_fl_dev_lock);
+		return 0;
+	case MTK_FLASH_IOC_SET_ONOFF:
+		mutex_lock(&mt6360_fl_dev_lock);
+		ret = mt6360_fl_apply(priv, fl_arg.ct_id, fl_arg.arg);
+		mutex_unlock(&mt6360_fl_dev_lock);
+		return ret;
+	default:
+		return -ENOTTY;
+	}
+
+	if (copy_to_user((void __user *)arg, &fl_arg, sizeof(fl_arg)))
+		return -EFAULT;
+	return 0;
+}
+
+static int mt6360_fl_open(struct inode *inode, struct file *file)
+{
+	return 0;
+}
+
+static int mt6360_fl_release(struct inode *inode, struct file *file)
+{
+	return 0;
+}
+
+static const struct file_operations mt6360_fl_fops = {
+	.owner = THIS_MODULE,
+	.open = mt6360_fl_open,
+	.release = mt6360_fl_release,
+	.unlocked_ioctl = mt6360_fl_ioctl,
+	.compat_ioctl = mt6360_fl_ioctl,
+};
+
+static struct miscdevice mt6360_fl_miscdev = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "flashlight",
+	.fops = &mt6360_fl_fops,
+};
+
 static ssize_t torchbrightness_show(struct device *dev,
 				    struct device_attribute *attr, char *buf)
 {
@@ -928,12 +1129,23 @@ static void mt6360_torch_compat_register(struct mt6360_priv *priv)
 	}
 	WRITE_ONCE(g_mt6360_torch_priv, priv);
 	priv->torch_pdev = pdev;
+	if (!mt6360_fl_misc_registered) {
+		ret = misc_register(&mt6360_fl_miscdev);
+		if (ret)
+			dev_warn(priv->dev, "failed to register /dev/flashlight: %d\n", ret);
+		else
+			mt6360_fl_misc_registered = true;
+	}
 }
 
 static void mt6360_torch_compat_unregister(struct mt6360_priv *priv)
 {
 	if (!priv->torch_pdev)
 		return;
+	if (mt6360_fl_misc_registered) {
+		misc_deregister(&mt6360_fl_miscdev);
+		mt6360_fl_misc_registered = false;
+	}
 	WRITE_ONCE(g_mt6360_torch_priv, NULL);
 	device_remove_file(&priv->torch_pdev->dev, &dev_attr_torchbrightness);
 	platform_device_unregister(priv->torch_pdev);

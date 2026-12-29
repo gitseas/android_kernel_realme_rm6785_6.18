@@ -1,0 +1,5 @@
+config MTK_CAM_CAL_RM6785
+	bool "MediaTek MT6785 cam_cal EEPROM driver (RM6785)"
+	depends on I2C && MTK_IMGSENSOR_RM6785
+	help
+	  Port of the 4.19 MediaTek MT6785 CAM_CAL EEPROM driver (/dev/CAM_CAL_DRV).

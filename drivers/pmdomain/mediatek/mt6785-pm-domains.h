@@ -108,8 +108,8 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6785[] = {
 		.sram_pdn_ack_bits = GENMASK(12, 12),
 		.bp_cfg = {
 			MT6785_BUS_PROT_INFRA_WR_TOPAXI_MM(BIT(3) | BIT(8)),
-			MT6785_BUS_PROT_SMI_WR_CLAMP_EN(BIT(4)),
 			MT6785_BUS_PROT_INFRA_WR_TOPAXI_MM(BIT(10)),
+			MT6785_BUS_PROT_SMI_WR_CLAMP_EN(BIT(4)),
 		},
 	},
 	[MT6785_POWER_DOMAIN_MD] = {

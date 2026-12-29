@@ -1,0 +1,16 @@
+config MTK_IMGSENSOR_RM6785
+	bool "MediaTek MT6785 imgsensor + seninf (RM6785 20682)"
+	depends on I2C && CAMERA_LDO
+	select MTK_IMGSENSOR_R_ABI
+	select OPLUS_IMGSENSOR
+	help
+	  Port of the 4.19 MediaTek MT6785 imgsensor/seninf driver and the
+	  Realme RM6785 (20682) image sensor drivers.
+
+config MTK_IMGSENSOR_R_ABI
+	bool
+	default n
+
+config OPLUS_IMGSENSOR
+	bool
+	default n

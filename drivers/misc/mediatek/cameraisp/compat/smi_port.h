@@ -1,0 +1,36 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef _COMPAT_SMI_PORT_H_
+#define _COMPAT_SMI_PORT_H_
+
+#define BW_COMP_NONE		0
+#define BW_COMP_DEFAULT		1
+
+#define SMI_LARB_PORT_ID(l, p)	(((l) << 5) | ((p) & 0x1f))
+
+#define SMI_IMGO		SMI_LARB_PORT_ID(6, 0)
+#define SMI_RRZO		SMI_LARB_PORT_ID(6, 1)
+#define SMI_AAO			SMI_LARB_PORT_ID(6, 2)
+#define SMI_AFO			SMI_LARB_PORT_ID(6, 3)
+#define SMI_LSCI_0		SMI_LARB_PORT_ID(6, 4)
+#define SMI_LSCI_1		SMI_LARB_PORT_ID(6, 5)
+#define SMI_PDO			SMI_LARB_PORT_ID(6, 6)
+#define SMI_BPCI		SMI_LARB_PORT_ID(6, 7)
+#define SMI_LCSO		SMI_LARB_PORT_ID(6, 8)
+#define SMI_AFO_1		SMI_LARB_PORT_ID(6, 9)
+#define SMI_PSO			SMI_LARB_PORT_ID(6, 10)
+#define SMI_LSCI_2		SMI_LARB_PORT_ID(6, 11)
+#define SMI_SOC0		SMI_LARB_PORT_ID(6, 12)
+#define SMI_SOC1		SMI_LARB_PORT_ID(6, 13)
+#define SMI_SOC2		SMI_LARB_PORT_ID(6, 14)
+#define SMI_CCUI		SMI_LARB_PORT_ID(6, 15)
+#define SMI_CCUO		SMI_LARB_PORT_ID(6, 16)
+#define SMI_UFEO		SMI_LARB_PORT_ID(6, 17)
+#define SMI_RAWI_A		SMI_LARB_PORT_ID(6, 18)
+#define SMI_RSSO_A		SMI_LARB_PORT_ID(6, 19)
+#define SMI_CCUG		SMI_LARB_PORT_ID(6, 20)
+#define SMI_PDI			SMI_LARB_PORT_ID(6, 21)
+#define SMI_FLKO		SMI_LARB_PORT_ID(6, 22)
+#define SMI_LMVO		SMI_LARB_PORT_ID(6, 23)
+#define SMI_UFGO		SMI_LARB_PORT_ID(6, 24)
+
+#endif /* _COMPAT_SMI_PORT_H_ */

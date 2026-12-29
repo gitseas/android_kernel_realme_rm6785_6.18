@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0
+config RM6785_SENSORS_BRIDGE
+	bool "RM6785 sensors-1.0 bridge over rm6785-scp"
+	depends on RM6785_SCP
+	default n
+	help
+	  Exposes /dev/sensorlist and /dev/m_*_misc + /sys/class/sensor/*
+	  backed by the LK-preloaded MT6785 SCP (CM4) firmware via rm6785-scp.

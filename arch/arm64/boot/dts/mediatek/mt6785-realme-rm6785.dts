@@ -125,15 +125,24 @@
 			alignment = <0 0x1000000>;
 			alloc-ranges = <0 0x40000000 0 0x80000000>;
 		};
+
+		/* MT6785 SCP can only remap DRAM in 0x40000000..0x8fffffff. */
+		scp_mem: scp-reserve-memory {
+			compatible = "shared-dma-pool";
+			no-map;
+			size = <0 0x600000>;
+			alignment = <0 0x1000000>;
+			alloc-ranges = <0 0x40000000 0 0x4f000000>;
+		};
 	};
 
 	/*
-	 * RM6785 20682 5000 mAh battery placeholder profile (required by
-	 * mt6359.dtsi gauge; OCV table to be refined from vendor 4.19 data).
+	 * RM6785 20682/20684 4500 mAh 2S battery profile (oppo6785_20684_charger.dtsi
+	 * batt_capacity_mah = <4500>; BQ28Z610 provides live SOC/volt/temp/rm/fcc).
 	 */
 	battery: battery {
 		compatible = "simple-battery";
-		charge-full-design-microamp-hours = <5000000>;
+		charge-full-design-microamp-hours = <4500000>;
 		ocv-capacity-celsius = <25>;
 		ocv-capacity-table-0 = <4328000 100>, <4268900 95>, <4214800 90>,
 				       <4158700 85>, <4106300 80>, <4056300 75>,
@@ -144,9 +153,35 @@
 				       <3679700 10>, <3630500 5>, <2942000 0>;
 	};
 
-	/* Required by MT6785 Little Kernel (matches mt6785-mainline 7e25c308). */
+	/* Required by MT6785 Little Kernel to preload SCP and populate /odm sensor table. */
 	scp: scp {
 		compatible = "mediatek,scp";
+		status = "okay";
+		reg = <0 0x10500000 0 0xc0000>,
+		      <0 0x105c0000 0 0x3000>,
+		      <0 0x105c4000 0 0x1000>,
+		      <0 0x105d4000 0 0x6000>;
+		interrupts = <GIC_SPI 201 IRQ_TYPE_LEVEL_HIGH>;
+		core_1 = "enable";
+		scp_sramSize = <0x000c0000>;
+		scp_mpuRegionId = <7>;
+	};
+
+	/* Active CM4 SCP node kept separate so LK does not patch status=disabled. */
+	rm6785_scp: scp-cm4@10500000 {
+		compatible = "mediatek,mt6785-scp";
+		status = "okay";
+		reg = <0 0x10500000 0 0xc0000>,
+		      <0 0x105c0000 0 0x3000>,
+		      <0 0x105c4000 0 0x1000>,
+		      <0 0x105d4000 0 0x6000>;
+		interrupts = <GIC_SPI 201 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&topckgen CLK_TOP_SCP>,
+			 <&infracfg CLK_INFRA_SCP>;
+		clock-names = "main", "infra";
+		mediatek,infracfg = <&infracfg>;
+		mediatek,topckgen = <&topckgen>;
+		memory-region = <&scp_mem>;
 	};
 
 	vibrator: regulator_vibrator {
@@ -166,6 +201,304 @@
 
 	spm_kick: spm-kick {
 		compatible = "mediatek,mt6785-spm-kick";
+	};
+
+	camera_ldo: camera-ldo {
+		compatible = "mediatek,gpio_camera_ldo";
+		pinctrl-names = "default", "camera_ldo_gpio_enp0", "camera_ldo_gpio_enp1";
+		pinctrl-0 = <&camera_ldo_pins_default>;
+		pinctrl-1 = <&camera_ldo_pins_enp0>;
+		pinctrl-2 = <&camera_ldo_pins_enp1>;
+		status = "okay";
+	};
+
+	/* Legacy 4.19 camera-isp nodes (order matches ISP_DEV_NODE_ENUM). */
+	camsys1: camsysisp@1a000000 {
+		compatible = "mediatek,camsys";
+		reg = <0 0x1a000000 0 0x1000>;
+		clocks = <&camsys CLK_CAM_MAIN>,
+			 <&camsys CLK_CAM_TG>,
+			 <&camsys CLK_CAM_SV0>,
+			 <&camsys CLK_CAM_SV1>,
+			 <&camsys CLK_CAM_LARB6>,
+			 <&camsys CLK_CAM_LARB7>,
+			 <&camsys CLK_CAM_GALS>,
+			 <&camsys CLK_CAM_SENINF>,
+			 <&camsys CLK_CAM_CCU>,
+			 <&camsys CLK_CAM_FAKE_ENG>,
+			 <&mmsys CLK_MM_GALS_CAM2MM>,
+			 <&mmsys CLK_MM_SMI_COMMON>,
+			 <&mmsys CLK_MM_GALS_COMM0>,
+			 <&mmsys CLK_MM_GALS_COMM1>;
+		clock-names = "CAMSYS_CAM_CGPDN",
+			      "CAMSYS_CAMTG_CGPDN",
+			      "CAMSYS_CAMSV0_CGPDN",
+			      "CAMSYS_CAMSV1_CGPDN",
+			      "CAMSYS_LARB6_CGPDN",
+			      "CAMSYS_LARB7_CGPDN",
+			      "CAMSYS_GALS_CGPDN",
+			      "CAMSYS_SENINF_CGPDN",
+			      "CAMSYS_CCU_CGPDN",
+			      "CAMSYS_FAKE_ENG_CGPDN",
+			      "MM_GALS_CAM2MM",
+			      "MM_SMI_COMMON",
+			      "MM_GALS_COMM0",
+			      "MM_GALS_COMM1";
+		iommus = <&iommu M4U_PORT_CAM_IMGO>,
+			 <&iommu M4U_PORT_CAM_RRZO>,
+			 <&iommu M4U_PORT_CAM_AAO>,
+			 <&iommu M4U_PORT_CAM_AFO>,
+			 <&iommu M4U_PORT_CAM_LSCI_0>,
+			 <&iommu M4U_PORT_CAM_LSCI_1>,
+			 <&iommu M4U_PORT_CAM_PDO>,
+			 <&iommu M4U_PORT_CAM_BPCI>,
+			 <&iommu M4U_PORT_CAM_LSCO>,
+			 <&iommu M4U_PORT_CAM_RSSO_A>,
+			 <&iommu M4U_PORT_CAM_UFEO>,
+			 <&iommu M4U_PORT_CAM_SOCO>,
+			 <&iommu M4U_PORT_CAM_SOC1>,
+			 <&iommu M4U_PORT_CAM_SOC2>,
+			 <&iommu M4U_PORT_CAM_CCUI>,
+			 <&iommu M4U_PORT_CAM_CCUO>,
+			 <&iommu M4U_PORT_CAM_RAWI_A>,
+			 <&iommu M4U_PORT_CAM_CCUG>,
+			 <&iommu M4U_PORT_CAM_PSO>,
+			 <&iommu M4U_PORT_CAM_AFO_1>,
+			 <&iommu M4U_PORT_CAM_LSCI_2>,
+			 <&iommu M4U_PORT_CAM_PDI>,
+			 <&iommu M4U_PORT_CAM_FLKO>,
+			 <&iommu M4U_PORT_CAM_LMVO>,
+			 <&iommu M4U_PORT_CAM_UFGO>;
+		power-domains = <&spm MT6785_POWER_DOMAIN_CAM>;
+	};
+
+	cam1@1a003000 {
+		compatible = "mediatek,cam1";
+		reg = <0 0x1a003000 0 0x1000>;
+		interrupts = <GIC_SPI 274 IRQ_TYPE_LEVEL_LOW>;
+	};
+
+	cam2@1a004000 {
+		compatible = "mediatek,cam2";
+		reg = <0 0x1a004000 0 0x2000>;
+		interrupts = <GIC_SPI 275 IRQ_TYPE_LEVEL_LOW>;
+	};
+
+	cam3@1a006000 {
+		compatible = "mediatek,cam3";
+		reg = <0 0x1a006000 0 0x2000>;
+		interrupts = <GIC_SPI 276 IRQ_TYPE_LEVEL_LOW>;
+	};
+
+	cam4@1a008000 {
+		compatible = "mediatek,cam4";
+		reg = <0 0x1a008000 0 0x2000>;
+		interrupts = <GIC_SPI 277 IRQ_TYPE_LEVEL_LOW>;
+	};
+
+	camsv1@1a050000 {
+		compatible = "mediatek,camsv1";
+		reg = <0 0x1a050000 0 0x1000>;
+		interrupts = <GIC_SPI 279 IRQ_TYPE_LEVEL_LOW>;
+	};
+
+	camsv2@1a051000 {
+		compatible = "mediatek,camsv2";
+		reg = <0 0x1a051000 0 0x1000>;
+		interrupts = <GIC_SPI 280 IRQ_TYPE_LEVEL_LOW>;
+	};
+
+	camsv3@1a052000 {
+		compatible = "mediatek,camsv3";
+		reg = <0 0x1a052000 0 0x1000>;
+		interrupts = <GIC_SPI 281 IRQ_TYPE_LEVEL_LOW>;
+	};
+
+	camsv4@1a053000 {
+		compatible = "mediatek,camsv4";
+		reg = <0 0x1a053000 0 0x1000>;
+		interrupts = <GIC_SPI 282 IRQ_TYPE_LEVEL_LOW>;
+	};
+
+	camsv5@1a054000 {
+		compatible = "mediatek,camsv5";
+		reg = <0 0x1a054000 0 0x1000>;
+	};
+
+	camsv6@1a055000 {
+		compatible = "mediatek,camsv6";
+		reg = <0 0x1a055000 0 0x1000>;
+	};
+
+	/* Legacy 4.19 camera-dip nodes (order matches DIP_DEV_NODE_ENUM). */
+	imgsys_config: imgsys-config@15020000 {
+		compatible = "mediatek,imgsys", "syscon";
+		reg = <0 0x15020000 0 0x1000>;
+		clocks = <&imgsys CLK_IMG_LARB5>,
+			 <&imgsys CLK_IMG_DIP>;
+		clock-names = "DIP_CG_IMG_LARB5",
+			      "DIP_CG_IMG_DIP";
+		assigned-clocks = <&topckgen CLK_TOP_IMG>,
+				  <&topckgen CLK_TOP_CAM>;
+		assigned-clock-parents = <&topckgen CLK_TOP_MAINPLL_D2>,
+					 <&topckgen CLK_TOP_MAINPLL_D2>;
+		power-domains = <&spm MT6785_POWER_DOMAIN_ISP>;
+		iommus = <&iommu M4U_PORT_IMG_IMGI>,
+			 <&iommu M4U_PORT_IMG_IMG2O>,
+			 <&iommu M4U_PORT_IMG_IMG3O>,
+			 <&iommu M4U_PORT_IMG_VIPI>,
+			 <&iommu M4U_PORT_IMG_LCEI>,
+			 <&iommu M4U_PORT_IMG_SMXI>,
+			 <&iommu M4U_PORT_IMG_SMXO>,
+			 <&iommu M4U_PORT_IMG_WPE0_RDMA1>,
+			 <&iommu M4U_PORT_IMG_WPE0_RDMA0>,
+			 <&iommu M4U_PORT_IMG_WPE0_WDMA>,
+			 <&iommu M4U_PORT_IMG_FDVT_RDB>,
+			 <&iommu M4U_PORT_IMG_FDVT_WRA>,
+			 <&iommu M4U_PORT_IMG_FDVT_RDA>,
+			 <&iommu M4U_PORT_IMG_WPE1_RDMA0>,
+			 <&iommu M4U_PORT_IMG_WPE1_RDMA1>,
+			 <&iommu M4U_PORT_IMG_WPE1_WDMA>,
+			 <&iommu M4U_PORT_IMG_DPE_RDMA>,
+			 <&iommu M4U_PORT_IMG_DPE_WDMA>,
+			 <&iommu M4U_PORT_IMG_MFB_RDMA0>,
+			 <&iommu M4U_PORT_IMG_MFB_RDMA1>,
+			 <&iommu M4U_PORT_IMG_MFB_WDMA>,
+			 <&iommu M4U_PORT_IMG_RSC_RDMA0>,
+			 <&iommu M4U_PORT_IMG_RSC_WDMA>,
+			 <&iommu M4U_PORT_IMG_OWE_RDMA>,
+			 <&iommu M4U_PORT_IMG_OWE_WDMA>,
+			 <&iommu M4U_PORT_IMG_FDVT_WRB>;
+	};
+
+	dip1@15022000 {
+		compatible = "mediatek,dip1";
+		reg = <0 0x15022000 0 0x6000>;
+		interrupts = <GIC_SPI 292 IRQ_TYPE_LEVEL_LOW>;
+	};
+
+	rsc@15029000 {
+		compatible = "mediatek,rsc";
+		reg = <0 0x15029000 0 0x1000>;
+		interrupts = <GIC_SPI 295 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&imgsys CLK_IMG_RSC>, <&imgsys CLK_IMG_LARB5>;
+		clock-names = "rsc", "larb5";
+		power-domains = <&spm MT6785_POWER_DOMAIN_ISP>;
+	};
+
+	rm6785_cmdq_bridge: rm6785-cmdq-bridge {
+		compatible = "realme,rm6785-cmdq-bridge";
+		mboxes = <&gce 2 CMDQ_THR_PRIO_HIGHEST>,
+			 <&gce 3 CMDQ_THR_PRIO_HIGHEST>,
+			 <&gce 4 CMDQ_THR_PRIO_HIGHEST>,
+			 <&gce 5 CMDQ_THR_PRIO_HIGHEST>;
+		clocks = <&mmsys CLK_MM_SMI_LARB0>,
+			 <&mmsys CLK_MM_SMI_LARB1>,
+			 <&mmsys CLK_MM_GALS_IMG2MM>,
+			 <&mmsys CLK_MM_MDP_DL_TX>,
+			 <&mmsys CLK_MM_MDP_DL_RX>,
+			 <&mmsys CLK_MM_IPU_DL_TX>,
+			 <&mmsys CLK_MM_IPU_DL_RX>,
+			 <&mmsys CLK_MM_MDP_RDMA0>,
+			 <&mmsys CLK_MM_MDP_RDMA1>,
+			 <&mmsys CLK_MM_MDP_RSZ0>,
+			 <&mmsys CLK_MM_MDP_RSZ1>,
+			 <&mmsys CLK_MM_MDP_TDSHP>,
+			 <&mmsys CLK_MM_MDP_WROT0>,
+			 <&mmsys CLK_MM_MDP_WROT1>,
+			 <&mmsys CLK_MM_MDP_AAL>,
+			 <&mmsys CLK_MM_MDP_HDR>,
+			 <&mmsys CLK_MM_DISP_COLOR0>;
+		clock-names = "mm_smi_larb0",
+			      "mm_smi_larb1",
+			      "mm_gals_img2mm",
+			      "mm_mdp_dl_tx",
+			      "mm_mdp_dl_rx",
+			      "mm_ipu_dl_tx",
+			      "mm_ipu_dl_rx",
+			      "mm_mdp_rdma0",
+			      "mm_mdp_rdma1",
+			      "mm_mdp_rsz0",
+			      "mm_mdp_rsz1",
+			      "mm_mdp_tdshp",
+			      "mm_mdp_wrot0",
+			      "mm_mdp_wrot1",
+			      "mm_mdp_aal",
+			      "mm_mdp_hdr",
+			      "mm_disp_color0";
+		power-domains = <&spm MT6785_POWER_DOMAIN_MM>;
+		iommus = <&iommu M4U_PORT_MDP_PVRIC0>,
+			 <&iommu M4U_PORT_MDP_PVRIC1>,
+			 <&iommu M4U_PORT_MDP_RDMA0>,
+			 <&iommu M4U_PORT_MDP_RDMA1>,
+			 <&iommu M4U_PORT_MDP_WROT0_R>,
+			 <&iommu M4U_PORT_MDP_WROT0_W>,
+			 <&iommu M4U_PORT_MDP_WROT1_R>,
+			 <&iommu M4U_PORT_MDP_WROT1_W>;
+	};
+
+	seninf_top: seninf-top@1a040000 {
+		compatible = "mediatek,seninf_top";
+		reg = <0 0x1a040000 0 0x1000>;
+		clocks = <&camsys CLK_CAM_SENINF>,
+			 <&topckgen CLK_TOP_SENINF0>,
+			 <&topckgen CLK_TOP_SENINF1>,
+			 <&topckgen CLK_TOP_SENINF2>,
+			 <&topckgen CLK_TOP_CAMTG1>,
+			 <&topckgen CLK_TOP_CAMTG2>,
+			 <&topckgen CLK_TOP_CAMTG3>,
+			 <&topckgen CLK_TOP_CAMTG4>,
+			 <&topckgen CLK_TOP_CAMTG5>,
+			 <&topckgen CLK_TOP_UNIVPLL_192M_D32>,
+			 <&topckgen CLK_TOP_UNIVPLL_192M_D16>,
+			 <&clk13m>,
+			 <&topckgen CLK_TOP_UNIVPLL_192M_D8>,
+			 <&clk26m>,
+			 <&topckgen CLK_TOP_UNIVPLL_192M_D4>,
+			 <&topckgen CLK_TOP_UNIVPLL_D3_D8>;
+		clock-names = "CAMSYS_SENINF_CGPDN",
+			      "TOP_MUX_SENINF",
+			      "TOP_MUX_SENINF1",
+			      "TOP_MUX_SENINF2",
+			      "TOP_MUX_CAMTG",
+			      "TOP_MUX_CAMTG2",
+			      "TOP_MUX_CAMTG3",
+			      "TOP_MUX_CAMTG4",
+			      "TOP_MUX_CAMTG5",
+			      "TOP_UNIVP_192M_D32",
+			      "TOP_UNIVP_192M_D16",
+			      "TOP_F26M_CK_D2",
+			      "TOP_UNIVP_192M_D8",
+			      "TOP_CLK26M",
+			      "TOP_UNIVP_192M_D4",
+			      "TOP_UNIVPLL_D3_D8";
+		power-domains = <&spm MT6785_POWER_DOMAIN_CAM>;
+		status = "okay";
+	};
+
+	seninf1-reg@1a040000 {
+		compatible = "mediatek,seninf1";
+		reg = <0 0x1a040000 0 0x1000>;
+	};
+
+	seninf2-reg@1a041000 {
+		compatible = "mediatek,seninf2";
+		reg = <0 0x1a041000 0 0x1000>;
+	};
+
+	seninf3-reg@1a042000 {
+		compatible = "mediatek,seninf3";
+		reg = <0 0x1a042000 0 0x1000>;
+	};
+
+	seninf4-reg@1a043000 {
+		compatible = "mediatek,seninf4";
+		reg = <0 0x1a043000 0 0x1000>;
+	};
+
+	seninf5-reg@1a044000 {
+		compatible = "mediatek,seninf5";
+		reg = <0 0x1a044000 0 0x1000>;
 	};
 };
 
@@ -241,6 +574,7 @@
 		compatible = "oplus,mp2650-charger";
 		reg = <0x5c>;
 		oplus,usb-supply = <&rm6785_charger>;
+		oplus,pd-supply = <&rm6785_tcpc>;
 	};
 };
 
@@ -416,7 +750,7 @@
 
 		rm6785_charger: charger {
 			compatible = "mediatek,mt6360-chg";
-			richtek,vinovp-microvolt = <6500000>;
+			richtek,vinovp-microvolt = <14500000>;
 
 			otg_vbus_regulator: usb-otg-vbus-regulator {
 				regulator-name = "usb-otg-vbus";
@@ -460,7 +794,7 @@
 			};
 		};
 
-		tcpc {
+		rm6785_tcpc: tcpc {
 			compatible = "mediatek,mt6360-tcpc";
 			interrupts-extended = <&pio 7 IRQ_TYPE_EDGE_FALLING>;
 			interrupt-names = "PD_IRQB";
@@ -474,9 +808,10 @@
 				data-role = "dual";
 				power-role = "dual";
 				try-power-role = "sink";
-				op-sink-microwatt = <10000000>;
+				op-sink-microwatt = <18000000>;
 				source-pdos = <PDO_FIXED(5000, 1500, PDO_FIXED_DUAL_ROLE | PDO_FIXED_DATA_SWAP)>;
-				sink-pdos = <PDO_FIXED(5000, 2000, PDO_FIXED_DUAL_ROLE | PDO_FIXED_DATA_SWAP)>;
+				sink-pdos = <PDO_FIXED(5000, 2000, PDO_FIXED_DUAL_ROLE | PDO_FIXED_DATA_SWAP)>,
+					    <PDO_FIXED(9000, 2000, 0)>;
 
 				port {
 					typec_con_hs: endpoint {
@@ -593,6 +928,12 @@
 		clock-names = "main";
 		#io-channel-cells = <1>;
 	};
+
+	rm6785_thermal: rm6785-thermal {
+		compatible = "realme,rm6785-thermal-compat";
+		io-channels = <&auxadc 0>, <&auxadc 1>;
+		io-channel-names = "ap-ntc", "mdpa-ntc";
+	};
 };
 
 /* ----------------------------------------------------- keep critical rails */
@@ -682,6 +1023,327 @@
 				 <PINMUX_GPIO46__FUNC_SDA6>;
 			bias-pull-up;
 			input-enable;
+		};
+	};
+
+	camera_ldo_pins_default: camera-ldo-pins-default {
+	};
+
+	camera_ldo_pins_enp0: camera-ldo-gpio-enp0 {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO122__FUNC_GPIO122>;
+			slew-rate = <1>;
+			output-low;
+		};
+	};
+
+	camera_ldo_pins_enp1: camera-ldo-gpio-enp1 {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO122__FUNC_GPIO122>;
+			slew-rate = <1>;
+			output-high;
+		};
+	};
+
+	i2c2_pins: i2c2-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO112__FUNC_SCL2>,
+				 <PINMUX_GPIO113__FUNC_SDA2>;
+			bias-pull-up;
+			input-enable;
+		};
+	};
+
+	i2c4_pins: i2c4-pins {
+		pins-bus {
+			pinmux = <PINMUX_GPIO110__FUNC_SCL4>,
+				 <PINMUX_GPIO111__FUNC_SDA4>;
+			bias-pull-up;
+			input-enable;
+		};
+	};
+
+	camera_pins_default: camdefault {
+	};
+
+	camera0_rst_low: camera0-rst-low {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO119__FUNC_GPIO119>;
+			output-low;
+		};
+	};
+
+	camera0_rst_high: camera0-rst-high {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO119__FUNC_GPIO119>;
+			output-high;
+		};
+	};
+
+	camera0_vcamd_off: camera0-vcamd-off {
+		pins-cmd-dat0 {
+			pinmux = <PINMUX_GPIO115__FUNC_GPIO115>;
+			output-low;
+		};
+		pins-cmd-dat1 {
+			pinmux = <PINMUX_GPIO123__FUNC_GPIO123>;
+			output-low;
+		};
+	};
+
+	camera0_vcamd_on: camera0-vcamd-on {
+		pins-cmd-dat0 {
+			pinmux = <PINMUX_GPIO115__FUNC_GPIO115>;
+			output-high;
+		};
+		pins-cmd-dat1 {
+			pinmux = <PINMUX_GPIO123__FUNC_GPIO123>;
+			output-high;
+		};
+	};
+
+	camera1_rst_low: camera1-rst-low {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO124__FUNC_GPIO124>;
+			output-low;
+		};
+	};
+
+	camera1_rst_high: camera1-rst-high {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO124__FUNC_GPIO124>;
+			output-high;
+		};
+	};
+
+	camera2_rst_low: camera2-rst-low {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO197__FUNC_GPIO197>;
+			output-low;
+		};
+	};
+
+	camera2_rst_high: camera2-rst-high {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO197__FUNC_GPIO197>;
+			output-high;
+		};
+	};
+
+	camera3_pnd_low: camera3-pnd-low {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO125__FUNC_GPIO125>;
+			output-low;
+		};
+	};
+
+	camera3_pnd_high: camera3-pnd-high {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO125__FUNC_GPIO125>;
+			output-high;
+		};
+	};
+
+	camera4_pnd_low: camera4-pnd-low {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO118__FUNC_GPIO118>;
+			output-low;
+		};
+	};
+
+	camera4_pnd_high: camera4-pnd-high {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO118__FUNC_GPIO118>;
+			output-high;
+		};
+	};
+
+	camera0_mclk_off: camera0-mclk-off {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO117__FUNC_GPIO117>;
+			drive-strength = <4>;
+		};
+	};
+
+	camera0_mclk_2ma: camera0-mclk-2ma {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO117__FUNC_CMMCLK1>;
+			drive-strength = <2>;
+		};
+	};
+
+	camera0_mclk_4ma: camera0-mclk-4ma {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO117__FUNC_CMMCLK1>;
+			drive-strength = <4>;
+		};
+	};
+
+	camera0_mclk_6ma: camera0-mclk-6ma {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO117__FUNC_CMMCLK1>;
+			drive-strength = <6>;
+		};
+	};
+
+	camera0_mclk_8ma: camera0-mclk-8ma {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO117__FUNC_CMMCLK1>;
+			drive-strength = <8>;
+		};
+	};
+
+	camera1_mclk_off: camera1-mclk-off {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO196__FUNC_GPIO196>;
+			drive-strength = <4>;
+		};
+	};
+
+	camera1_mclk_2ma: camera1-mclk-2ma {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO196__FUNC_CMMCLK4>;
+			drive-strength = <2>;
+		};
+	};
+
+	camera1_mclk_4ma: camera1-mclk-4ma {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO196__FUNC_CMMCLK4>;
+			drive-strength = <4>;
+		};
+	};
+
+	camera1_mclk_6ma: camera1-mclk-6ma {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO196__FUNC_CMMCLK4>;
+			drive-strength = <6>;
+		};
+	};
+
+	camera1_mclk_8ma: camera1-mclk-8ma {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO196__FUNC_CMMCLK4>;
+			drive-strength = <8>;
+		};
+	};
+
+	camera2_mclk_off: camera2-mclk-off {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO120__FUNC_GPIO120>;
+			drive-strength = <4>;
+		};
+	};
+
+	camera2_mclk_2ma: camera2-mclk-2ma {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO120__FUNC_CMMCLK2>;
+			drive-strength = <2>;
+		};
+	};
+
+	camera2_mclk_4ma: camera2-mclk-4ma {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO120__FUNC_CMMCLK2>;
+			drive-strength = <4>;
+		};
+	};
+
+	camera2_mclk_6ma: camera2-mclk-6ma {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO120__FUNC_CMMCLK2>;
+			drive-strength = <6>;
+		};
+	};
+
+	camera2_mclk_8ma: camera2-mclk-8ma {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO120__FUNC_CMMCLK2>;
+			drive-strength = <8>;
+		};
+	};
+
+	camera3_mclk_off: camera3-mclk-off {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO121__FUNC_GPIO121>;
+			drive-strength = <4>;
+		};
+	};
+
+	camera3_mclk_2ma: camera3-mclk-2ma {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO121__FUNC_CMMCLK3>;
+			drive-strength = <2>;
+		};
+	};
+
+	camera3_mclk_4ma: camera3-mclk-4ma {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO121__FUNC_CMMCLK3>;
+			drive-strength = <4>;
+		};
+	};
+
+	camera3_mclk_6ma: camera3-mclk-6ma {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO121__FUNC_CMMCLK3>;
+			drive-strength = <6>;
+		};
+	};
+
+	camera3_mclk_8ma: camera3-mclk-8ma {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO121__FUNC_CMMCLK3>;
+			drive-strength = <8>;
+		};
+	};
+
+	camera4_mclk_off: camera4-mclk-off {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO116__FUNC_GPIO116>;
+			drive-strength = <4>;
+		};
+	};
+
+	camera4_mclk_2ma: camera4-mclk-2ma {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO116__FUNC_CMMCLK0>;
+			drive-strength = <2>;
+		};
+	};
+
+	camera4_mclk_4ma: camera4-mclk-4ma {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO116__FUNC_CMMCLK0>;
+			drive-strength = <4>;
+		};
+	};
+
+	camera4_mclk_6ma: camera4-mclk-6ma {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO116__FUNC_CMMCLK0>;
+			drive-strength = <6>;
+		};
+	};
+
+	camera4_mclk_8ma: camera4-mclk-8ma {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO116__FUNC_CMMCLK0>;
+			drive-strength = <8>;
+		};
+	};
+
+	camera_mipi_switch_low: camera-mipi-switch-low {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO72__FUNC_GPIO72>;
+			output-low;
+		};
+	};
+
+	camera_mipi_switch_high: camera-mipi-switch-high {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO72__FUNC_GPIO72>;
+			output-high;
 		};
 	};
 
@@ -953,6 +1615,62 @@
 	};
 };
 
+&rm6785_i2c2 {
+	status = "okay";
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c2_pins>;
+
+	camera_main_mtk: camera_main@1a {
+		compatible = "mediatek,camera_main";
+		reg = <0x1a>;
+		status = "okay";
+	};
+
+	camera_main_af_mtk: camera_main_af@c {
+		compatible = "mediatek,CAMERA_MAIN_AF";
+		reg = <0x0c>;
+		status = "okay";
+	};
+
+	camera_main_eeprom_mtk: camera_main_eeprom@50 {
+		compatible = "mediatek,camera_main_eeprom";
+		reg = <0x50>;
+		status = "okay";
+	};
+};
+
+&rm6785_i2c4 {
+	status = "okay";
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c4_pins>;
+
+	camera_sub_mtk: camera_sub@2d {
+		compatible = "mediatek,camera_sub";
+		reg = <0x2d>;
+		status = "okay";
+	};
+
+	camera_sub_eeprom_mtk: camera_sub_eeprom@52 {
+		compatible = "mediatek,camera_sub_eeprom";
+		reg = <0x52>;
+		status = "okay";
+	};
+
+	camera_main_two_mtk: camera_main_two@10 {
+		compatible = "mediatek,camera_main_hw";
+		reg = <0x10>;
+		status = "okay";
+	};
+
+	camera_main_two_eeprom_mtk: camera_main_two_eeprom@50 {
+		compatible = "mediatek,camera_main_two_eeprom";
+		reg = <0x50>;
+		status = "okay";
+	};
+};
+
 &rm6785_i2c6 {
 	status = "okay";
 	clock-frequency = <400000>;
@@ -972,6 +1690,12 @@
 		reg = <0x59>;
 		awinic,pa-channel = <0>;
 		sound-name-prefix = "Spk2";
+	};
+
+	i2c_camera_ldo@29 {
+		compatible = "mediatek,i2c_camera_ldo";
+		reg = <0x29>;
+		status = "okay";
 	};
 };
 
@@ -1150,7 +1874,10 @@
 / {
 	accdet: accdet { };
 	apuart0: apuart0 { };
-	camera_af_hw_node: camera_af_hw_node { };
+	camera_af_hw_node: camera_af_hw_node {
+		compatible = "mediatek,camera_af_lens";
+		status = "okay";
+	};
 	charger: charger { };
 	consys: consys { };
 	dispsys_config: dispsys_config { };
@@ -1171,7 +1898,89 @@
 	i2c8: legacy-i2c8 { };
 	i2c9: legacy-i2c9 { };
 	irq_nfc: irq_nfc { };
-	kd_camera_hw1: kd_camera_hw1 { };
+	kd_camera_hw1: kd_camera_hw1 {
+		compatible = "mediatek,imgsensor";
+		pinctrl-names = "default",
+				"cam0_rst0", "cam0_rst1",
+				"cam0_ldo_vcamd_0", "cam0_ldo_vcamd_1",
+				"cam1_rst0", "cam1_rst1",
+				"cam2_rst0", "cam2_rst1",
+				"cam3_pnd0", "cam3_pnd1",
+				"cam4_pnd0", "cam4_pnd1",
+				"cam0_mclk_off",
+				"cam0_mclk_2mA", "cam0_mclk_4mA",
+				"cam0_mclk_6mA", "cam0_mclk_8mA",
+				"cam1_mclk_off",
+				"cam1_mclk_2mA", "cam1_mclk_4mA",
+				"cam1_mclk_6mA", "cam1_mclk_8mA",
+				"cam2_mclk_off",
+				"cam2_mclk_2mA", "cam2_mclk_4mA",
+				"cam2_mclk_6mA", "cam2_mclk_8mA",
+				"cam3_mclk_off",
+				"cam3_mclk_2mA", "cam3_mclk_4mA",
+				"cam3_mclk_6mA", "cam3_mclk_8mA",
+				"cam4_mclk_off",
+				"cam4_mclk_2mA", "cam4_mclk_4mA",
+				"cam4_mclk_6mA", "cam4_mclk_8mA",
+				"cam_mipi_switch_sel_0", "cam_mipi_switch_sel_1";
+		pinctrl-0 = <&camera_pins_default>;
+		pinctrl-1 = <&camera0_rst_low>;
+		pinctrl-2 = <&camera0_rst_high>;
+		pinctrl-3 = <&camera0_vcamd_off>;
+		pinctrl-4 = <&camera0_vcamd_on>;
+		pinctrl-5 = <&camera1_rst_low>;
+		pinctrl-6 = <&camera1_rst_high>;
+		pinctrl-7 = <&camera2_rst_low>;
+		pinctrl-8 = <&camera2_rst_high>;
+		pinctrl-9 = <&camera3_pnd_low>;
+		pinctrl-10 = <&camera3_pnd_high>;
+		pinctrl-11 = <&camera4_pnd_low>;
+		pinctrl-12 = <&camera4_pnd_high>;
+		pinctrl-13 = <&camera0_mclk_off>;
+		pinctrl-14 = <&camera0_mclk_2ma>;
+		pinctrl-15 = <&camera0_mclk_4ma>;
+		pinctrl-16 = <&camera0_mclk_6ma>;
+		pinctrl-17 = <&camera0_mclk_8ma>;
+		pinctrl-18 = <&camera1_mclk_off>;
+		pinctrl-19 = <&camera1_mclk_2ma>;
+		pinctrl-20 = <&camera1_mclk_4ma>;
+		pinctrl-21 = <&camera1_mclk_6ma>;
+		pinctrl-22 = <&camera1_mclk_8ma>;
+		pinctrl-23 = <&camera2_mclk_off>;
+		pinctrl-24 = <&camera2_mclk_2ma>;
+		pinctrl-25 = <&camera2_mclk_4ma>;
+		pinctrl-26 = <&camera2_mclk_6ma>;
+		pinctrl-27 = <&camera2_mclk_8ma>;
+		pinctrl-28 = <&camera3_mclk_off>;
+		pinctrl-29 = <&camera3_mclk_2ma>;
+		pinctrl-30 = <&camera3_mclk_4ma>;
+		pinctrl-31 = <&camera3_mclk_6ma>;
+		pinctrl-32 = <&camera3_mclk_8ma>;
+		pinctrl-33 = <&camera4_mclk_off>;
+		pinctrl-34 = <&camera4_mclk_2ma>;
+		pinctrl-35 = <&camera4_mclk_4ma>;
+		pinctrl-36 = <&camera4_mclk_6ma>;
+		pinctrl-37 = <&camera4_mclk_8ma>;
+		pinctrl-38 = <&camera_mipi_switch_low>;
+		pinctrl-39 = <&camera_mipi_switch_high>;
+		cam0_vcamio-supply = <&mt6359_vcamio_ldo_reg>;
+		cam1_vcamio-supply = <&mt6359_vcamio_ldo_reg>;
+		cam2_vcamio-supply = <&mt6359_vcamio_ldo_reg>;
+		cam3_vcamio-supply = <&mt6359_vcamio_ldo_reg>;
+		cam4_vcamio-supply = <&mt6359_vcamio_ldo_reg>;
+		/*
+		 * Stock dtbo rewrites cam0..4_vcamio-supply to the empty
+		 * mt_pmic_vcamio_ldo_reg stub node. Keep an untouched alias so
+		 * camera_hw/regulator.c always resolves the real MT6359 VCAMIO.
+		 */
+		rm6785_vcamio-supply = <&mt6359_vcamio_ldo_reg>;
+		cam0_enable_sensor = "imx682_mipi_raw s5kgm1sp_mipi_raw sarter_qtech_main_s5kgm1sp ov13b10_mipi_raw s5kgw1_mipi_raw salaa_qtech_main_s5kgm1sp";
+		cam1_enable_sensor = "imx471_mipi_raw1 s5k4h7_mipi_raw s5k3p9sp_mipi_raw";
+		cam2_enable_sensor = "ov8856_mipi_raw sala_wide_ov8856";
+		cam3_enable_sensor = "ov02b10_mipi_raw gc2375h_mipi_raw_19661 gc02k0_mipi_raw";
+		cam4_enable_sensor = "ov02b1b_mipi_mono gc02m0_mipi_mono";
+		status = "okay";
+	};
 	keypad: keypad { };
 	lk_charger: lk_charger { };
 	main_pmic: main_pmic { };
