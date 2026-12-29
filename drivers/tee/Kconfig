@@ -23,3 +23,6 @@ source "drivers/tee/tstee/Kconfig"
 source "drivers/tee/qcomtee/Kconfig"
 
 endif
+
+# Not part of CONFIG_TEE: carries its own client API for Trustonic Kinibi.
+source "drivers/tee/gud/Kconfig"

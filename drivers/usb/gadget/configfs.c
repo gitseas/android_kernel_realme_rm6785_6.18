@@ -292,7 +292,8 @@ static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
 	 * would break something if removed.
 	 */
 	if (!strlen(name) || strcmp(name, "none") == 0) {
-		ret = unregister_gadget(gi);
+		ret = !strcmp(name, "none") && !gi->composite.gadget_driver.udc_name ?
+			0 : unregister_gadget(gi);
 		if (ret)
 			goto err;
 		kfree(name);

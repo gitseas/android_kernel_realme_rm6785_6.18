@@ -88,8 +88,12 @@ struct mt6360_priv {
 	struct regmap *regmap;
 	struct mutex lock;
 	unsigned int fled_strobe_used;
+	unsigned int fled_timeout_latched;
 	unsigned int fled_torch_used;
+	bool strobe_timeout_irq;
 	unsigned int leds_active;
+	struct platform_device *torch_pdev;
+	unsigned int torch_level;
 	unsigned int leds_count;
 	struct mt6360_led leds[] __counted_by(leds_count);
 };
@@ -231,6 +235,29 @@ static int _mt6360_flash_brightness_set(struct led_classdev_flash *fl_cdev,
 				  MT6360_ISTROBE_MASK, val);
 }
 
+/*
+ * The chip ends a strobe by itself when the timeout programmed into STRBTO
+ * expires; this event is how the driver learns about it. Clearing the software
+ * flag here is what makes the "flash_strobe" attribute read 0 again by itself,
+ * and the latch is what lets mt6360_fault_get() report the timeout exactly once.
+ */
+static irqreturn_t mt6360_strobe_timeout_irq(int irq, void *data)
+{
+	struct mt6360_led *led = data;
+	struct mt6360_priv *priv = led->priv;
+	u32 bit = BIT(led->led_no);
+
+	mutex_lock(&priv->lock);
+	priv->fled_strobe_used &= ~bit;
+	priv->fled_timeout_latched |= bit;
+	mutex_unlock(&priv->lock);
+
+	dev_dbg(led->flash.led_cdev.dev, "strobe of LED %d ended by timeout\n",
+		led->led_no);
+
+	return IRQ_HANDLED;
+}
+
 static int mt6360_strobe_set(struct led_classdev_flash *fl_cdev, bool state)
 {
 	struct mt6360_led *led =
@@ -368,8 +395,18 @@ static int mt6360_fault_get(struct led_classdev_flash *fl_cdev, u32 *fault)
 	if (chg_stat & MT6360_FLEDCHGVINOVP_MASK)
 		rfault |= LED_FAULT_INPUT_VOLTAGE;
 
-	if (fled_stat & strobe_timeout_mask)
+	/*
+	 * The chip latches its strobe-timeout status and this driver has no
+	 * documented way to clear it, so once the timeout interrupt is wired the
+	 * event is what reports the timeout: one bitmap entry per timeout, read
+	 * and cleared here. Without the interrupt, fall back to the status bit.
+	 */
+	if (priv->fled_timeout_latched & BIT(led->led_no)) {
 		rfault |= LED_FAULT_TIMEOUT;
+		priv->fled_timeout_latched &= ~BIT(led->led_no);
+	} else if (!priv->strobe_timeout_irq && (fled_stat & strobe_timeout_mask)) {
+		rfault |= LED_FAULT_TIMEOUT;
+	}
 
 	if (fled_stat & fled_short_mask)
 		rfault |= LED_FAULT_SHORT_CIRCUIT;
@@ -781,6 +818,128 @@ static void mt6360_v4l2_flash_release(struct mt6360_priv *priv)
 	}
 }
 
+/*
+ * The MT6360 MFD cell gives the LED block the two strobe-timeout events as
+ * named interrupt resources (drivers/mfd/mt6360-core.c:305-311), so wiring them
+ * needs no DT or binding change. A board whose chip does not deliver them keeps
+ * working without, only with the stale-flag behaviour this driver had before.
+ */
+static void mt6360_request_strobe_timeout_irqs(struct platform_device *pdev,
+					       struct mt6360_priv *priv)
+{
+	int i;
+
+	for (i = 0; i < priv->leds_count; i++) {
+		struct mt6360_led *led = priv->leds + i;
+		const char *name;
+		int irq, ret;
+
+		if (led->led_no == MT6360_LED_FLASH1)
+			name = "fled1_strb_to_evt";
+		else if (led->led_no == MT6360_LED_FLASH2)
+			name = "fled2_strb_to_evt";
+		else
+			continue;
+
+		irq = platform_get_irq_byname_optional(pdev, name);
+		if (irq <= 0)
+			continue;
+
+		ret = devm_request_threaded_irq(&pdev->dev, irq, NULL,
+						mt6360_strobe_timeout_irq,
+						IRQF_ONESHOT, name, led);
+		if (ret) {
+			dev_warn(&pdev->dev,
+				 "no %s event for LED %d: %d\n", name,
+				 led->led_no, ret);
+			continue;
+		}
+
+		priv->strobe_timeout_irq = true;
+	}
+}
+
+static struct mt6360_priv *g_mt6360_torch_priv;
+static const unsigned char mt6360_torch_map[7] = {
+	1, 3, 5, 7, 9, 11, 13,
+};
+
+static ssize_t torchbrightness_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct mt6360_priv *priv = READ_ONCE(g_mt6360_torch_priv);
+
+	return sysfs_emit(buf, "%u\n", priv ? READ_ONCE(priv->torch_level) : 0);
+}
+
+static ssize_t torchbrightness_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct mt6360_priv *priv = READ_ONCE(g_mt6360_torch_priv);
+	int value, i, ret = 0;
+
+	if (!priv)
+		return -ENODEV;
+	if (kstrtoint(buf, 0, &value))
+		return -EINVAL;
+	value = clamp(value, 0, (int)ARRAY_SIZE(mt6360_torch_map));
+
+	for (i = 0; i < priv->leds_count; i++) {
+		struct mt6360_led *led = &priv->leds[i];
+		enum led_brightness b = 0;
+
+		if (led->led_no != MT6360_LED_FLASH1 &&
+		    led->led_no != MT6360_LED_FLASH2)
+			continue;
+		if (value > 0)
+			b = min_t(unsigned int, mt6360_torch_map[value - 1],
+				  led->flash.led_cdev.max_brightness);
+		ret = mt6360_torch_brightness_set(&led->flash.led_cdev, b);
+		if (ret)
+			return ret;
+	}
+	WRITE_ONCE(priv->torch_level, value);
+	return count;
+}
+static DEVICE_ATTR_RW(torchbrightness);
+
+static void mt6360_torch_compat_register(struct mt6360_priv *priv)
+{
+	struct platform_device *pdev;
+	int ret;
+
+	if (!(priv->leds_active & (BIT(MT6360_LED_FLASH1) |
+				   BIT(MT6360_LED_FLASH2))))
+		return;
+	pdev = platform_device_register_simple("flashlights_mt6360", -1,
+					       NULL, 0);
+	if (IS_ERR(pdev)) {
+		dev_warn(priv->dev, "failed to create flashlights_mt6360: %pe\n",
+			 pdev);
+		return;
+	}
+	ret = device_create_file(&pdev->dev, &dev_attr_torchbrightness);
+	if (ret) {
+		dev_warn(priv->dev, "failed to create torchbrightness: %d\n",
+			 ret);
+		platform_device_unregister(pdev);
+		return;
+	}
+	WRITE_ONCE(g_mt6360_torch_priv, priv);
+	priv->torch_pdev = pdev;
+}
+
+static void mt6360_torch_compat_unregister(struct mt6360_priv *priv)
+{
+	if (!priv->torch_pdev)
+		return;
+	WRITE_ONCE(g_mt6360_torch_priv, NULL);
+	device_remove_file(&priv->torch_pdev->dev, &dev_attr_torchbrightness);
+	platform_device_unregister(priv->torch_pdev);
+	priv->torch_pdev = NULL;
+}
+
 static int mt6360_led_probe(struct platform_device *pdev)
 {
 	struct mt6360_priv *priv;
@@ -859,6 +1018,16 @@ static int mt6360_led_probe(struct platform_device *pdev)
 		i++;
 	}
 
+	/*
+	 * The bias-strobe-timeout events are part of the LED block itself, so they
+	 * are wired here - and priv is passed rather than read back from the
+	 * drvdata, because the drvdata is set below, at the end of a probe that
+	 * has nothing to do once the LEDs are registered. Reading it here cost a
+	 * NULL dereference at probe (LEAD-NOTE-23).
+	 */
+	mt6360_request_strobe_timeout_irqs(pdev, priv);
+	mt6360_torch_compat_register(priv);
+
 	platform_set_drvdata(pdev, priv);
 	return 0;
 
@@ -871,6 +1040,7 @@ static void mt6360_led_remove(struct platform_device *pdev)
 {
 	struct mt6360_priv *priv = platform_get_drvdata(pdev);
 
+	mt6360_torch_compat_unregister(priv);
 	mt6360_v4l2_flash_release(priv);
 }
 

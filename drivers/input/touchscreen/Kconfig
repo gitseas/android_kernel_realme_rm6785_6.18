@@ -370,6 +370,19 @@ config TOUCHSCREEN_EXC3000
 	  To compile this driver as a module, choose M here: the
 	  module will be called exc3000.
 
+config TOUCHSCREEN_FOCALTECH_FT3418
+	tristate "FocalTech FT3418 incell AMOLED touchscreen"
+	depends on I2C
+	depends on OF
+	help
+	  Say Y here to enable support for the FocalTech FT3418 touchscreen
+	  controller, an incell part that sits behind AMOLED panels and reports
+	  up to ten contact points through its 63 byte frame. It identifies as
+	  0x54/0x52 and is not an FT5x06-family device.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called focaltech-ft3418.
+
 config TOUCHSCREEN_FUJITSU
 	tristate "Fujitsu serial touchscreen"
 	select SERIO
@@ -688,6 +701,15 @@ config TOUCHSCREEN_NOVATEK_NVT_TS
 
 	  To compile this driver as a module, choose M here: the
 	  module will be called novatek-nvt-ts.
+
+config TOUCHSCREEN_NOVATEK_NVT_TS_SPI
+	tristate "Novatek NT36672C SPI no-flash touchscreen support"
+	depends on SPI && OF
+	select REGMAP
+	help
+	  Say Y here if you have a Novatek NT36672C no-flash SPI touchscreen
+	  (such as on Realme RM6785). Firmware is loaded at runtime from
+	  /odm/firmware or /lib/firmware (supports Oppo FwUp containers).
 
 config TOUCHSCREEN_IMAGIS
 	tristate "Imagis touchscreen support"

@@ -48,9 +48,18 @@ static const struct ufs_dev_quirk ufs_mtk_dev_fixups[] = {
 	{}
 };
 
+static const struct ufs_mtk_drv_data ufs_mtk_mt6785_drv_data = {
+	.ref_clk_ctrl_mode = REF_CLK_CTRL_HALF_HW_MODE,
+};
+
+static const struct ufs_mtk_drv_data ufs_mtk_mt8183_drv_data = {
+	.ref_clk_ctrl_mode = REF_CLK_CTRL_HW_MODE,
+};
+
 static const struct of_device_id ufs_mtk_of_match[] = {
-	{ .compatible = "mediatek,mt8183-ufshci" },
-	{ .compatible = "mediatek,mt8195-ufshci" },
+	{ .compatible = "mediatek,mt6785-ufshci", .data = &ufs_mtk_mt6785_drv_data },
+	{ .compatible = "mediatek,mt8183-ufshci", .data = &ufs_mtk_mt8183_drv_data },
+	{ .compatible = "mediatek,mt8195-ufshci", .data = &ufs_mtk_mt8183_drv_data },
 	{},
 };
 MODULE_DEVICE_TABLE(of, ufs_mtk_of_match);
@@ -193,11 +202,20 @@ static void ufs_mtk_crypto_enable(struct ufs_hba *hba)
 	struct arm_smccc_res res;
 
 	ufs_mtk_crypto_ctrl(res, 1);
-	if (res.a0) {
-		dev_info(hba->dev, "%s: crypto enable failed, err: %lu\n",
-			 __func__, res.a0);
-		hba->caps &= ~UFSHCD_CAP_CRYPTO;
+	if (!res.a0)
+		return;
+
+	/* Older MT6785 ATF only supports the legacy HW FDE/FBE control SMC. */
+	arm_smccc_smc(MTK_SIP_KERNEL_HW_FDE_UFS_CTL_LEGACY,
+		      UFS_MTK_SIP_LEGACY_CRYPTO_RESUME, 0, 0, 0, 0, 0, 0, &res);
+	if (!res.a0) {
+		dev_info(hba->dev, "crypto enabled via legacy SiP call\n");
+		return;
 	}
+
+	dev_info(hba->dev, "%s: crypto enable failed, err: %lu\n",
+		 __func__, res.a0);
+	hba->caps &= ~UFSHCD_CAP_CRYPTO;
 }
 
 static void ufs_mtk_host_reset(struct ufs_hba *hba)
@@ -339,6 +357,16 @@ static int ufs_mtk_setup_ref_clk(struct ufs_hba *hba, bool on)
 		return 0;
 
 	ufs_mtk_ref_clk_notify(on, PRE_CHANGE, res);
+
+	switch (host->drv_data->ref_clk_ctrl_mode) {
+	case REF_CLK_CTRL_SW_MODE:
+		goto out;
+	case REF_CLK_CTRL_HALF_HW_MODE:
+		ufshcd_writel(hba, REFCLK_RELEASE, REG_UFS_REFCLK_CTRL);
+		goto out;
+	default:
+		break;
+	}
 
 	if (on) {
 		ufshcd_writel(hba, REFCLK_REQUEST, REG_UFS_REFCLK_CTRL);
@@ -1205,7 +1233,6 @@ failed:
  */
 static int ufs_mtk_init(struct ufs_hba *hba)
 {
-	const struct of_device_id *id;
 	struct device *dev = hba->dev;
 	struct ufs_mtk_host *host;
 	struct Scsi_Host *shost = hba->host;
@@ -1222,8 +1249,8 @@ static int ufs_mtk_init(struct ufs_hba *hba)
 	host->hba = hba;
 	ufshcd_set_variant(hba, host);
 
-	id = of_match_device(ufs_mtk_of_match, dev);
-	if (!id) {
+	host->drv_data = device_get_match_data(hba->dev);
+	if (!host->drv_data) {
 		err = -EINVAL;
 		goto out;
 	}

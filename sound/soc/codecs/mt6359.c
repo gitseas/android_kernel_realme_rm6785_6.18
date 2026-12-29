@@ -2809,6 +2809,8 @@ static int mt6359_codec_probe(struct snd_soc_component *cmpnt)
 	struct mt6359_priv *priv = snd_soc_component_get_drvdata(cmpnt);
 
 	snd_soc_component_init_regmap(cmpnt, priv->regmap);
+	priv->ana_gain[AUDIO_ANALOG_VOLUME_LINEOUTL] = DL_GAIN_N_1DB;
+	priv->ana_gain[AUDIO_ANALOG_VOLUME_LINEOUTR] = DL_GAIN_N_1DB;
 
 	return mt6359_codec_init_reg(cmpnt);
 }

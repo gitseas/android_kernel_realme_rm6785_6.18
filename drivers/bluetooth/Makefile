@@ -53,3 +53,13 @@ hci_uart-$(CONFIG_BT_HCIUART_AG6XX)	+= hci_ag6xx.o
 hci_uart-$(CONFIG_BT_HCIUART_MRVL)	+= hci_mrvl.o
 hci_uart-$(CONFIG_BT_HCIUART_AML)	+= hci_aml.o
 hci_uart-objs				:= $(hci_uart-y)
+
+obj-$(CONFIG_BT_MTKBTIF)		+= btmtkbtif.o
+CFLAGS_btmtkbtif.o += -DMTK_WCN_WMT_STP_EXP_SYMBOL_ABSTRACT
+CFLAGS_btmtkbtif.o += -DWMT_IDC_SUPPORT=0
+CFLAGS_btmtkbtif.o += -DWMT_PLAT_ALPS=1
+CFLAGS_btmtkbtif.o += -I$(srctree)/drivers/misc/mediatek/connectivity/common/common_main/include
+CFLAGS_btmtkbtif.o += -I$(srctree)/drivers/misc/mediatek/connectivity/common/common_main/linux/include
+CFLAGS_btmtkbtif.o += -I$(srctree)/drivers/misc/mediatek/connectivity/compat/include
+CFLAGS_btmtkbtif.o += -I$(srctree)/drivers/misc/mediatek/connectivity/common
+CFLAGS_btmtkbtif.o += -include $(srctree)/drivers/misc/mediatek/connectivity/compat/include/mtk-bsp-compat.h

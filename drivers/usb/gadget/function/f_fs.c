@@ -21,6 +21,7 @@
 #include <linux/pagemap.h>
 #include <linux/export.h>
 #include <linux/fs_parser.h>
+#include <linux/fsnotify.h>
 #include <linux/hid.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -1932,6 +1933,7 @@ static struct dentry *ffs_sb_create_file(struct super_block *sb,
 	}
 
 	d_add(dentry, inode);
+	fsnotify_create(d_inode(sb->s_root), dentry);
 	return dentry;
 }
 

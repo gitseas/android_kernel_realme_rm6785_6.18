@@ -1444,6 +1444,11 @@ static int lvts_resume(struct device *dev)
 
 static const u32 default_conn_cmds[] = { 0xC103FFFF, 0xC502FF55 };
 static const u32 mt7988_conn_cmds[] = { 0xC103FFFF, 0xC502FC55 };
+/*
+ * MT6785 sensing devices take the 0x81 write prefix (vendor
+ * mtk_lvts_tc.c lvts_device_identification(): reset all, read the ID).
+ */
+static const u32 mt6785_conn_cmds[] = { 0x8103FFFF, 0x8502FF55 };
 
 /*
  * Write device mask: 0xC1030000
@@ -1459,6 +1464,58 @@ static const u32 mt7988_init_cmds[] = {
 	0xC1030300, 0xC1030420, 0xC1030500, 0xC10307A6, 0xC1030CFC,
 	0xC1030A8C, 0xC103098D, 0xC10308F1, 0xC1030B04, 0xC1030E01,
 	0xC10306B8
+};
+
+static const u32 mt6785_init_cmds[] = {
+	0x81030420, 0x81030500, 0x81030300, 0x810308C3, 0x8103098D,
+	0x81030C7C, 0x81030AA8, 0x81030B04, 0x81030E01, 0x810306B8
+};
+
+static const struct lvts_ctrl_data mt6785_lvts_data_ctrl[] = {
+	{
+		.lvts_sensor = {
+			{ .dt_id = MT6785_BIG_CPU0,
+			  .cal_offsets = { 4, 5, 6 } },
+			{ .dt_id = MT6785_BIG_CPU1,
+			  .cal_offsets = { 8, 9, 10 } },
+		},
+		VALID_SENSOR_MAP(1, 1, 0, 0),
+		.offset = 0x0,
+		.mode = LVTS_MSR_FILTERED_MODE,
+	},
+	{
+		.lvts_sensor = {
+			{ .dt_id = MT6785_LITTLE_CPU0,
+			  .cal_offsets = { 12, 13, 14 } },
+			{ .dt_id = MT6785_LITTLE_CPU1,
+			  .cal_offsets = { 16, 17, 18 } },
+			{ .dt_id = MT6785_LITTLE_CPU2,
+			  .cal_offsets = { 20, 21, 22 } }
+		},
+		VALID_SENSOR_MAP(1, 1, 1, 0),
+		.offset = 0x100,
+		.mode = LVTS_MSR_FILTERED_MODE,
+	},
+	{
+		.lvts_sensor = {
+			{ .dt_id = MT6785_GPU0,
+			  .cal_offsets = { 24, 25, 26 } },
+			{ .dt_id = MT6785_GPU1,
+			  .cal_offsets = { 28, 29, 30 } }
+		},
+		VALID_SENSOR_MAP(1, 1, 0, 0),
+		.offset = 0x200,
+		.mode = LVTS_MSR_FILTERED_MODE,
+	},
+	{
+		.lvts_sensor = {
+			{ .dt_id = MT6785_VPU,
+			  .cal_offsets = { 32, 33, 34 } }
+		},
+		VALID_SENSOR_MAP(1, 0, 0, 0),
+		.offset = 0x300,
+		.mode = LVTS_MSR_FILTERED_MODE,
+	}
 };
 
 /*
@@ -1753,6 +1810,19 @@ static const struct lvts_ctrl_data mt8195_lvts_ap_data_ctrl[] = {
 	}
 };
 
+static const struct lvts_data mt6785_lvts_data = {
+	.lvts_ctrl	= mt6785_lvts_data_ctrl,
+	.conn_cmd	= mt6785_conn_cmds,
+	.init_cmd	= mt6785_init_cmds,
+	.num_lvts_ctrl	= ARRAY_SIZE(mt6785_lvts_data_ctrl),
+	.num_conn_cmd	= ARRAY_SIZE(mt6785_conn_cmds),
+	.num_init_cmd	= ARRAY_SIZE(mt6785_init_cmds),
+	.temp_factor	= LVTS_COEFF_A_MT7988,
+	.temp_offset	= LVTS_COEFF_B_MT7988,
+	.gt_calib_bit_offset = 0,
+	.def_calibration = 19000,
+};
+
 static const struct lvts_data mt7988_lvts_ap_data = {
 	.lvts_ctrl	= mt7988_lvts_ap_data_ctrl,
 	.conn_cmd	= mt7988_conn_cmds,
@@ -1857,6 +1927,7 @@ static const struct lvts_data mt8195_lvts_ap_data = {
 };
 
 static const struct of_device_id lvts_of_match[] = {
+	{ .compatible = "mediatek,mt6785-lvts", .data = &mt6785_lvts_data },
 	{ .compatible = "mediatek,mt7988-lvts-ap", .data = &mt7988_lvts_ap_data },
 	{ .compatible = "mediatek,mt8186-lvts", .data = &mt8186_lvts_data },
 	{ .compatible = "mediatek,mt8188-lvts-mcu", .data = &mt8188_lvts_mcu_data },
