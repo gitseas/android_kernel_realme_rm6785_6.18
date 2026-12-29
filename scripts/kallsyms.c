@@ -602,9 +602,18 @@ static bool is_ignored_symbol(const char *name, char type)
 		"susfs_set_avc_log_spoofing",
 		"susfs_set_batch_sid",
 		"susfs_set_cmdline_or_bootconfig",
+		"ksu_incompatible_types_generation",
+		"ksu_incompatible_types_policy",
+		"ksu_original_types_backup",
+		"ksu_original_types_lock",
+		"ksu_original_types_watermark",
+		"ksu_selinux_hide_enable",
+		"ksu_wrapper_splice_eof",
+		"susfs_get_non_sus_mnt_id_unique_from_mnt",
 		"susfs_set_hide_sus_mnts_for_non_su_procs",
 		"susfs_set_priority_uid_filter",
 		"susfs_set_priority_uid_filter.is_uid_filter_set_before",
+		"susfs_set_sid",
 		"susfs_set_sus_path_uid_filter",
 		"susfs_set_sus_path_uid_filter.is_uid_filter_set_before",
 		"susfs_set_uname",
@@ -618,8 +627,10 @@ static bool is_ignored_symbol(const char *name, char type)
 		"susfs_spoof_uname",
 		"susfs_srcu_open_redirect",
 		"susfs_srcu_open_redirect_srcu_data",
+		"susfs_srcu_open_redirect_srcu_usage",
 		"susfs_srcu_sus_path_loop",
 		"susfs_srcu_sus_path_loop_srcu_data",
+		"susfs_srcu_sus_path_loop_srcu_usage",
 		"susfs_start_sdcard_monitor_fn",
 		"susfs_sus_kstat_spoof_generic_fillattr",
 		"susfs_sus_kstat_spoof_inotify_fdinfo",
@@ -650,10 +661,13 @@ static bool is_ignored_symbol(const char *name, char type)
 
 	const char * const *p;
 
-	if (ksu_susfs_symbol_hide)
+	if (ksu_susfs_symbol_hide) {
+		if (!strncmp(name, "ksu_get_feature.__UNIQUE_ID_ddebug", 34))
+			return true;
 		for (p = ksu_susfs_prefixes; *p; p++)
 			if (!strcmp(name, *p))
 				return true;
+	}
 
 	if (type == 'u' || type == 'n')
 		return true;
