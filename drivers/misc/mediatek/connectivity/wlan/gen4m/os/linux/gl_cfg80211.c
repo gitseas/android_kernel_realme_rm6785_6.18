@@ -7223,9 +7223,10 @@ int mtk_cfg_assoc(struct wiphy *wiphy,
 int mtk_cfg_remain_on_channel(struct wiphy *wiphy,
 			      struct wireless_dev *wdev,
 			      struct ieee80211_channel *chan,
-			      unsigned int duration, u64 cookie,
+			      unsigned int duration, u64 *cookie,
 			      const u8 *rx_addr)
 {
+	static atomic64_t s_roc_cookie = ATOMIC64_INIT(0);
 	struct GLUE_INFO *prGlueInfo = NULL;
 
 	/* rx_addr only matters for a multi-link answer; single-link device */
@@ -7238,13 +7239,15 @@ int mtk_cfg_remain_on_channel(struct wiphy *wiphy,
 		return -EFAULT;
 	}
 
+	*cookie = (u64)atomic64_inc_return(&s_roc_cookie);
+
 	if (mtk_IsP2PNetDevice(prGlueInfo, wdev->netdev) > 0) {
 		return mtk_p2p_cfg80211_remain_on_channel(wiphy, wdev, chan,
-				duration, cookie);
+				duration, *cookie);
 	}
 	/* STA Mode */
 	return mtk_cfg80211_remain_on_channel(wiphy, wdev, chan,
-					      duration, cookie);
+					      duration, *cookie);
 }
 
 int mtk_cfg_cancel_remain_on_channel(struct wiphy *wiphy,
@@ -7272,7 +7275,7 @@ int mtk_cfg_cancel_remain_on_channel(struct wiphy *wiphy,
 #if KERNEL_VERSION(3, 14, 0) <= CFG80211_VERSION_CODE
 int mtk_cfg_mgmt_tx(struct wiphy *wiphy,
 		    struct wireless_dev *wdev,
-		    struct cfg80211_mgmt_tx_params *params, u64 cookie)
+		    struct cfg80211_mgmt_tx_params *params, u64 *cookie)
 #else
 int mtk_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 		struct ieee80211_channel *channel, bool offchan,
@@ -7280,6 +7283,7 @@ int mtk_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 		bool dont_wait_for_ack, u64 *cookie)
 #endif
 {
+	static atomic64_t s_mgmt_cookie = ATOMIC64_INIT(0);
 	struct GLUE_INFO *prGlueInfo = NULL;
 
 	prGlueInfo = (struct GLUE_INFO *) wiphy_priv(wiphy);
@@ -7289,12 +7293,14 @@ int mtk_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 		return -EFAULT;
 	}
 
+	*cookie = (u64)atomic64_inc_return(&s_mgmt_cookie);
+
 #if KERNEL_VERSION(3, 14, 0) <= CFG80211_VERSION_CODE
 	if (mtk_IsP2PNetDevice(prGlueInfo, wdev->netdev) > 0)
 		return mtk_p2p_cfg80211_mgmt_tx(wiphy, wdev, params,
-						cookie);
+						*cookie);
 	/* STA Mode */
-	return mtk_cfg80211_mgmt_tx(wiphy, wdev, params, cookie);
+	return mtk_cfg80211_mgmt_tx(wiphy, wdev, params, *cookie);
 #else /* KERNEL_VERSION(3, 14, 0) > CFG80211_VERSION_CODE */
 	if (mtk_IsP2PNetDevice(prGlueInfo, wdev->netdev) > 0) {
 		return mtk_p2p_cfg80211_mgmt_tx(wiphy, wdev, channel, offchan,

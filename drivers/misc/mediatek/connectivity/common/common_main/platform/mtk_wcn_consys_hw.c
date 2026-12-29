@@ -76,8 +76,8 @@
 */
 static INT32 mtk_wmt_probe(struct platform_device *pdev);
 static void mtk_wmt_remove(struct platform_device *pdev);
-static INT32 mtk_wmt_suspend(void *data);
-static void mtk_wmt_resume(void *data);
+static INT32 mtk_wmt_suspend(void);
+static void mtk_wmt_resume(void);
 
 /*******************************************************************************
 *                            P U B L I C   D A T A
@@ -164,18 +164,7 @@ static const struct syscore_ops wmt_dbg_syscore_ops = {
 	.resume = mtk_wmt_resume,
 };
 
-/*
- * Linux 7.3.4 replaced register_syscore_ops(struct syscore_ops *) with
- * register_syscore(struct syscore *), and the hooks now take an opaque
- * data pointer (include/linux/syscore_ops.h; an in-tree user is
- * arch/arm/mach-pxa/irq.c:227). The vendor only ever passes the ops
- * through, so a one-element wrapper keeps the same single registration.
- */
 static bool wmt_dbg_syscore_registered;
-
-static struct syscore wmt_dbg_syscore = {
-	.ops = &wmt_dbg_syscore_ops,
-};
 
 /* GPIO part */
 struct pinctrl *consys_pinctrl;
@@ -565,7 +554,7 @@ static void mtk_wmt_remove(struct platform_device *pdev)
 	atomic_set(&g_probe_called, 0);
 }
 
-static INT32 mtk_wmt_suspend(void *data)
+static INT32 mtk_wmt_suspend(void)
 {
 	WMT_PLAT_PR_INFO(" mtk_wmt_suspend !!");
 	WMT_STEP_DO_ACTIONS_FUNC(STEP_TRIGGER_POINT_WHEN_AP_SUSPEND);
@@ -619,7 +608,7 @@ static void plat_resume_handler(struct work_struct *work)
 	}
 }
 
-static void mtk_wmt_resume(void *data)
+static void mtk_wmt_resume(void)
 {
 	WMT_PLAT_PR_INFO(" mtk_wmt_resume !!");
 	schedule_work(&plt_resume_worker);
@@ -1148,7 +1137,7 @@ INT32 mtk_wcn_consys_hw_init(VOID)
 			retry++;
 			WMT_PLAT_PR_INFO("g_probe_called = 0, retry = %d\n", retry);
 		}
-		register_syscore(&wmt_dbg_syscore);
+		register_syscore_ops(&wmt_dbg_syscore_ops);
 		wmt_dbg_syscore_registered = true;
 	}
 
@@ -1172,7 +1161,7 @@ INT32 mtk_wcn_consys_hw_deinit(VOID)
 	 * never added dereferences its empty list node (comb6 trial, 18.11: the phone panicked in a udev worker)
 	 */
 	if (wmt_dbg_syscore_registered) {
-		unregister_syscore(&wmt_dbg_syscore);
+		unregister_syscore_ops(&wmt_dbg_syscore_ops);
 		wmt_dbg_syscore_registered = false;
 	}
 
