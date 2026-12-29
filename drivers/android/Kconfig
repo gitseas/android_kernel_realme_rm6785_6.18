@@ -133,6 +133,14 @@ config ANDROID_WRAPFD_KUNIT_TEST
 
 	  If unsure, say N.
 
+config RM6785_ASHMEM
+	bool "Enable the C Anonymous Shared Memory Subsystem (ashmem)"
+	depends on SHMEM && !ASHMEM
+	default y
+	help
+	  C implementation of /dev/ashmem for Android vendor HALs when the
+	  Rust staging ashmem driver (CONFIG_ASHMEM) is disabled.
+
 source "drivers/android/wrapfd/Kconfig"
 
 endmenu

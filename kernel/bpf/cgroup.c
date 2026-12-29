@@ -2141,6 +2141,14 @@ int __cgroup_bpf_run_filter_getsockopt(struct sock *sk, int level,
 				    &ctx, bpf_prog_run, retval, NULL);
 	release_sock(sk);
 
+	/*
+	 * RM6785 bring-up compat: ROM ships ro.bpf.kver_override=5.10.247 for
+	 * the stock 4.19 kernel, so NetBpfLoad loads the 5.10..6.0 getsockopt
+	 * program expecting -EPERM for SO_ANDROID_DROP_REASON (0x0ad01d01).
+	 */
+	if (ret == -ENOPROTOOPT && level == SOL_SOCKET && optname == 0x0ad01d01)
+		ret = -EPERM;
+
 	if (ret < 0)
 		goto out;
 

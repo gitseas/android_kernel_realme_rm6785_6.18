@@ -159,7 +159,7 @@ static struct platform_driver mtk_wmt_dev_drv = {
 		   },
 };
 
-static const struct syscore_ops wmt_dbg_syscore_ops = {
+static struct syscore_ops wmt_dbg_syscore_ops = {
 	.suspend = mtk_wmt_suspend,
 	.resume = mtk_wmt_resume,
 };
