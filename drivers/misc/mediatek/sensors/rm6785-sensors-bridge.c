@@ -32,6 +32,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
@@ -326,6 +327,8 @@ struct rm6785_sensors {
 	struct work_struct dispatch_work;
 	struct delayed_work timesync_work;
 	struct notifier_block scp_nb;
+	struct notifier_block pm_nb;
+	bool als_suspend_paused;
 
 	struct miscdevice list_misc;
 	u32 dbg_ipi_rx;
@@ -674,6 +677,8 @@ static int sh_set_enable(struct rm6785_sensors *s, u8 st, bool en)
 	hw_st = sensor_hw_type(st);
 	mutex_lock(&s->cmd_lock);
 	s->state[st].enabled = en;
+	if (st == ST_LIGHT)
+		s->als_suspend_paused = false;
 	if (!s->state[st].rate)
 		s->state[st].rate = default_rate_for_type(st);
 	if (!s->state[hw_st].rate)
@@ -1170,6 +1175,63 @@ static void sh_chre_ipi_cb(int id, void *data, unsigned int len)
 	memcpy(s->chre_rx_buf, data, copy_len);
 	s->chre_rx_len = copy_len;
 	complete(&s->chre_rx_comp);
+}
+
+static int sh_pm_notify_cb(struct notifier_block *nb, unsigned long event,
+			   void *ptr)
+{
+	struct rm6785_sensors *s = container_of(nb, struct rm6785_sensors, pm_nb);
+	struct sh_config_cmd cmd = { };
+	bool send = false;
+
+	if (!READ_ONCE(s->hub_inited))
+		return NOTIFY_DONE;
+
+	/*
+	 * vendor.mediatek.hardware.pq@2.2-service keeps non-wakeup ST_LIGHT
+	 * open at 200 ms / batch=0 even while the screen is off, causing the
+	 * SCP to assert R12_SC_SCP2SPM_WAKEUP (0x800) during deep sleep.
+	 * Pause it across system suspend without disturbing wakeup sensors.
+	 */
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+		mutex_lock(&s->cmd_lock);
+		if (s->state[ST_LIGHT].enabled && !s->als_suspend_paused) {
+			s->als_suspend_paused = true;
+			cmd.evt_type = EVT_SENSOR_CFG;
+			cmd.sensor_type = ST_LIGHT;
+			cmd.cmd = CONFIG_CMD_DISABLE;
+			cmd.rate = s->state[ST_LIGHT].rate;
+			cmd.latency = s->state[ST_LIGHT].latency;
+			send = true;
+		}
+		mutex_unlock(&s->cmd_lock);
+		if (send)
+			chre_send_config_cmd(s, &cmd);
+		break;
+	case PM_POST_SUSPEND:
+		mutex_lock(&s->cmd_lock);
+		if (s->als_suspend_paused) {
+			s->als_suspend_paused = false;
+			if (s->state[ST_LIGHT].enabled) {
+				cmd.evt_type = EVT_SENSOR_CFG;
+				cmd.sensor_type = ST_LIGHT;
+				cmd.cmd = CONFIG_CMD_ENABLE;
+				cmd.rate = s->state[ST_LIGHT].rate ?
+					   s->state[ST_LIGHT].rate :
+					   default_rate_for_type(ST_LIGHT);
+				cmd.latency = s->state[ST_LIGHT].latency;
+				send = true;
+			}
+		}
+		mutex_unlock(&s->cmd_lock);
+		if (send)
+			chre_send_config_cmd(s, &cmd);
+		break;
+	default:
+		break;
+	}
+	return NOTIFY_DONE;
 }
 
 static int sh_scp_notify_cb(struct notifier_block *nb, unsigned long event,
@@ -1694,6 +1756,8 @@ static int __init rm6785_sensors_init(void)
 	g_sens = s;
 	s->scp_nb.notifier_call = sh_scp_notify_cb;
 	rm6785_scp_register_notify(&s->scp_nb);
+	s->pm_nb.notifier_call = sh_pm_notify_cb;
+	register_pm_notifier(&s->pm_nb);
 
 	pr_info("initialized (major=%d, %d channels)\n", s->major, CH_MAX);
 	return 0;
@@ -1721,6 +1785,7 @@ static void __exit rm6785_sensors_exit(void)
 
 	if (!s)
 		return;
+	unregister_pm_notifier(&s->pm_nb);
 	rm6785_scp_unregister_notify(&s->scp_nb);
 	cancel_delayed_work_sync(&s->timesync_work);
 	cancel_work_sync(&s->init_work);
