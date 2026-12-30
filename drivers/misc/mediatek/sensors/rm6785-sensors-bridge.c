@@ -860,9 +860,10 @@ static void dispatch_unit(struct rm6785_sensors *s, const struct sh_data_unit *u
 	case ST_ACCEL_UNCALI:
 	case ST_GYRO_UNCALI:
 	case ST_MAG_UNCALI:
-		ev.word[0] = u->vec.x;
-		ev.word[1] = u->vec.y;
-		ev.word[2] = u->vec.z;
+		/* Match vendor uncali_*hub.c (CONFIG_NANOHUB): raw = cali + bias. */
+		ev.word[0] = u->vec.x + u->vec.x_bias;
+		ev.word[1] = u->vec.y + u->vec.y_bias;
+		ev.word[2] = u->vec.z + u->vec.z_bias;
 		ev.word[3] = u->vec.x_bias;
 		ev.word[4] = u->vec.y_bias;
 		ev.word[5] = u->vec.z_bias;
@@ -908,9 +909,9 @@ static void dispatch_unit(struct rm6785_sensors *s, const struct sh_data_unit *u
 				alt_ev.reserved = ev.reserved;
 				alt_ev.time_stamp = ev.time_stamp;
 				alt_ev.status = u->vec.status;
-				alt_ev.word[0] = u->vec.x;
-				alt_ev.word[1] = u->vec.y;
-				alt_ev.word[2] = u->vec.z;
+				alt_ev.word[0] = u->vec.x + u->vec.x_bias;
+				alt_ev.word[1] = u->vec.y + u->vec.y_bias;
+				alt_ev.word[2] = u->vec.z + u->vec.z_bias;
 				alt_ev.word[3] = u->vec.x_bias;
 				alt_ev.word[4] = u->vec.y_bias;
 				alt_ev.word[5] = u->vec.z_bias;
@@ -1446,8 +1447,12 @@ static ssize_t maglibinfo_show(struct device *d, struct device_attribute *a, cha
 static DEVICE_ATTR_RO(maglibinfo);
 
 /* Multi-sensor channels: fusion, situ, step_c */
+/* Match vendor vender_div: ori=100, grv/gmrv/rv=1000000, la/grav/unacc=1000,
+ * ungyro=7505747 (DEGREE_TO_RAD, matching gyroactive), unmag=1000 (matching
+ * magactive), pdr=1000.
+ */
 static ssize_t fusionactive_show(struct device *d, struct device_attribute *a, char *b)
-	{ return sysfs_emit(b, "100,10000,10000,10000,1000,1000,1000,1000,1000,1000\n"); }
+	{ return sysfs_emit(b, "100,1000000,1000000,1000000,1000,1000,1000,7505747,1000,1000\n"); }
 static ssize_t fusionactive_store(struct device *d, struct device_attribute *a, const char *b, size_t c)
 	{ return store_multi_active("%d,%d", b, c); }
 static ssize_t fusionbatch_show(struct device *d, struct device_attribute *a, char *b)
