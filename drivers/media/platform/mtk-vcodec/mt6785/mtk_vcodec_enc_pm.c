@@ -107,12 +107,18 @@ int mtk_vcodec_init_enc_pm(struct mtk_vcodec_dev *mtkdev)
 		mtk_v4l2_err("[VCODEC][ERROR] Unable to devm_clk_get MT_CG_VENC\n");
 		ret = PTR_ERR(pm->clk_MT_CG_VENC);
 	}
+	pm_runtime_set_suspended(pm->dev);
+	pm_runtime_enable(pm->dev);
 #endif
 	return ret;
 }
 
 void mtk_vcodec_release_enc_pm(struct mtk_vcodec_dev *mtkdev)
 {
+#ifndef FPGA_PWRCLK_API_DISABLE
+	if (mtkdev->pm.dev)
+		pm_runtime_disable(mtkdev->pm.dev);
+#endif
 #if ENC_EMI_BW
 #endif
 }
