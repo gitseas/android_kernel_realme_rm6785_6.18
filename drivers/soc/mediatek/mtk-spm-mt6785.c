@@ -81,7 +81,13 @@
 #define MT6785_SPM_BASE_PHYS			0x10006000
 #define SPM_PCM_REG13_DATA			0x0110
 #define SPM_PCM_TIMER_OUT			0x0128
+#define SPM_IRQ_STA				0x0130
+#define MD32PCM_WAKEUP_STA			0x0138
 #define SPM_WAKEUP_STA				0x0140
+#define GIC_WAKEUP_STA				0x01b0
+#define SPM_SW_RSV_0				0x0608
+#define SPM_SW_RSV_5				0x061c
+#define SPM_SW_RSV_6				0x0620
 
 #define PCM_32K_TICKS_PER_SEC			32768
 
@@ -128,9 +134,10 @@ static int rm6785_spm_suspend_valid(suspend_state_t state)
 
 static int rm6785_spm_suspend_enter(suspend_state_t state)
 {
-	struct arm_smccc_res res;
+	struct arm_smccc_res res, r_args, r_susp, r_sleep, r_fin;
 	u32 timer_val = rm6785_spm_wake_sec * PCM_32K_TICKS_PER_SEC;
-	u32 wake_sta = 0, timer_out = 0;
+	u32 wake_sta = 0, timer_out = 0, r12 = 0, r13 = 0, wake_misc = 0;
+	u32 irq_sta = 0, gic_sta = 0, md32_sta = 0, rsv6 = 0;
 
 	if (state != PM_SUSPEND_MEM)
 		return -EINVAL;
@@ -143,30 +150,40 @@ static int rm6785_spm_suspend_enter(suspend_state_t state)
 
 	arm_smccc_smc(MTK_SIP_KERNEL_SPM_SUSPEND_ARGS,
 		      rm6785_spm_flags, rm6785_spm_flags1,
-		      timer_val, 0, 0, 0, 0, &res);
+		      timer_val, 0, 0, 0, 0, &r_args);
 	arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_SUSPEND,
-		      0, 0, 0, 0, 0, 0, &res);
+		      0, 0, 0, 0, 0, 0, &r_susp);
 	arm_smccc_smc(MTK_SIP_KERNEL_SPM_LEGACY_SLEEP,
-		      0, 0, 0, 0, 0, 0, 0, &res);
+		      0, 0, 0, 0, 0, 0, 0, &r_sleep);
 	arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_SUSPEND_FINISH,
-		      0, 0, 0, 0, 0, 0, &res);
+		      0, 0, 0, 0, 0, 0, &r_fin);
 
 	if (rm6785_spm_use_wdt)
 		arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_PCM_WDT,
 			      0, 0, 0, 0, 0, 0, &res);
 
 	if (mt6785_spm_base) {
-		wake_sta = readl(mt6785_spm_base + SPM_WAKEUP_STA);
+		r13 = readl(mt6785_spm_base + SPM_PCM_REG13_DATA);
 		timer_out = readl(mt6785_spm_base + SPM_PCM_TIMER_OUT);
+		irq_sta = readl(mt6785_spm_base + SPM_IRQ_STA);
+		md32_sta = readl(mt6785_spm_base + MD32PCM_WAKEUP_STA);
+		wake_sta = readl(mt6785_spm_base + SPM_WAKEUP_STA);
+		gic_sta = readl(mt6785_spm_base + GIC_WAKEUP_STA);
+		r12 = readl(mt6785_spm_base + SPM_SW_RSV_0);
+		wake_misc = readl(mt6785_spm_base + SPM_SW_RSV_5);
+		rsv6 = readl(mt6785_spm_base + SPM_SW_RSV_6);
 	}
-	rm6785_spm_last_wake_sta = wake_sta;
-	rm6785_spm_last_timer_out = timer_out;
+	rm6785_spm_last_wake_sta = r12 ? r12 : wake_sta;
+	rm6785_spm_last_timer_out = rsv6 ? rsv6 : timer_out;
 	rm6785_spm_sleep_cnt++;
 
-	pr_info("spm legacy sleep #%u done: flags=%#x timer=%u woke_sta=%#x timer_out=%u (%u.%03us)\n",
-		rm6785_spm_sleep_cnt, rm6785_spm_flags, timer_val, wake_sta, timer_out,
-		timer_out / PCM_32K_TICKS_PER_SEC,
-		((timer_out % PCM_32K_TICKS_PER_SEC) * 1000) / PCM_32K_TICKS_PER_SEC);
+	pr_info("spm legacy sleep #%u done: flags=%#x/%#x timer=%u r12=%#x raw=%#x misc=%#x r13=%#x irq=%#x gic=%#x md32=%#x rsv6=%u (%u.%03us) tout=%u smc=%ld/%ld/%ld/%ld\n",
+		rm6785_spm_sleep_cnt, rm6785_spm_flags, rm6785_spm_flags1,
+		timer_val, r12, wake_sta, wake_misc, r13, irq_sta, gic_sta,
+		md32_sta, rsv6, rsv6 / PCM_32K_TICKS_PER_SEC,
+		((rsv6 % PCM_32K_TICKS_PER_SEC) * 1000) / PCM_32K_TICKS_PER_SEC,
+		timer_out, (long)r_args.a0, (long)r_susp.a0,
+		(long)r_sleep.a0, (long)r_fin.a0);
 	return 0;
 }
 
