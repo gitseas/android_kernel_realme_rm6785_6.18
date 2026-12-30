@@ -459,6 +459,12 @@ struct bg_disp_state {
 	bool fbdc_active;
 	bool zc_init_done;
 	u32 last_con;
+	u32 last_src_size;
+	u32 last_dst_off;
+	u32 last_pitch_msb;
+	u32 last_pitch_reg;
+	u32 last_clip;
+	u32 last_hdr_pitch;
 	dma_addr_t last_iova;
 	dma_addr_t active_iova;
 	dma_addr_t prev_iova;
@@ -473,6 +479,10 @@ struct bg_disp_state {
 	void __iomem *mmsys_regs;
 	int rdma_irq;
 	u64 hw_vsync_last_ns;
+	u64 late_sof_cnt;
+	u64 acq_wait_cnt;
+	u64 acq_none_cnt;
+	u64 acq_timeout_cnt;
 
 	struct mutex lock;
 	spinlock_t fence_lock;
@@ -549,7 +559,7 @@ static int bg_create_sync_fence(struct dma_fence **out_fence, u32 seqno)
 	return fd;
 }
 
-static void bg_ovl_program_fbdc(u64 buf_phys, const struct disp_input_config *cfg,
+static bool bg_ovl_program_fbdc(u64 buf_phys, const struct disp_input_config *cfg,
 				u32 src_w, u32 src_h, u32 src_pitch_bytes);
 
 static void bg_signal_vsync_fences(struct bg_disp_state *d, ktime_t ts,
@@ -565,12 +575,15 @@ static void bg_signal_vsync_fences(struct bg_disp_state *d, ktime_t ts,
 	if (commit_pending && d->pending_frame.valid && d->ovl_regs) {
 		struct bg_pending_frame p = d->pending_frame;
 
+		if (!bg_ovl_program_fbdc((u64)p.iova, &p.cfg,
+					 p.src_w, p.src_h, p.src_pitch_bytes)) {
+			/* Missed VBLANK (active scanout already started); retry next VBLANK. */
+			spin_unlock_irqrestore(&d->fence_lock, flags);
+			return;
+		}
 		d->pending_frame.valid = false;
 		d->pending_frame.pf = NULL;
 		d->pending_frame.rf = NULL;
-
-		bg_ovl_program_fbdc((u64)p.iova, &p.cfg,
-				    p.src_w, p.src_h, p.src_pitch_bytes);
 		wmb();
 		d->prev_iova = d->active_iova;
 		d->active_iova = p.iova;
@@ -640,8 +653,10 @@ static void bg_signal_vsync_fences(struct bg_disp_state *d, ktime_t ts,
 		d->frame_count++;
 		if (d->frame_count == 1 || d->frame_count == 5 ||
 		    (d->frame_count % 300) == 0)
-			pr_info("presented VBLANK-atomic AFBC frame #%llu iova=%pad fmt=%#x %ux%u pitch=%u\n",
-				d->frame_count, &p_iova, p_fmt, p_w, p_h, p_pitch);
+			pr_info("presented VBLANK-atomic AFBC frame #%llu iova=%pad fmt=%#x %ux%u pitch=%u late_sof=%llu acq=%llu/%llu/%llu\n",
+				d->frame_count, &p_iova, p_fmt, p_w, p_h, p_pitch,
+				d->late_sof_cnt,
+				d->acq_wait_cnt, d->acq_none_cnt, d->acq_timeout_cnt);
 	}
 }
 
@@ -859,7 +874,7 @@ static u32 bg_ovl_con_for_fmt(enum DISP_FORMAT fmt)
 	return con | BIT(8) | 0xffU;
 }
 
-static void bg_ovl_program_fbdc(u64 buf_phys, const struct disp_input_config *cfg,
+static bool bg_ovl_program_fbdc(u64 buf_phys, const struct disp_input_config *cfg,
 				u32 src_w, u32 src_h, u32 src_pitch_bytes)
 {
 	void __iomem *ovl = g_disp->ovl_regs;
@@ -904,13 +919,22 @@ static void bg_ovl_program_fbdc(u64 buf_phys, const struct disp_input_config *cf
 		writel((u32)(buf_phys + hdr_off), ovl + BG_OVL_L0_ADDR + l_off);
 		writel(readl(ovl + BG_OVL_DATAPATH_CON) | BIT(0) | BIT(24) | BIT(25) | BIT(26) |
 		       BIT(4 + l), ovl + BG_OVL_DATAPATH_CON);
+		g_disp->last_src_size = (h_align << 16) | w_align;
+		g_disp->last_dst_off = (dst_y << 16) | dst_x;
+		g_disp->last_pitch_msb = BIT(20) | ((pitch_x8 >> 16) & 0xfU);
+		g_disp->last_pitch_reg = (old_pitch & 0xffff0000U) | (pitch_x8 & 0xffffU);
+		g_disp->last_clip = clip;
+		g_disp->last_hdr_pitch = hdr_pitch;
 		g_disp->fbdc_active = true;
 		pr_info("OVL0 L%u HW AFBC enabled (hdr_off=%#x hdr_pitch=%u %ux%u pitch=%u v_pitch=%u dp=%#x src_con=%#x con=%#x cfg1=%#x)\n",
 			l, hdr_off, hdr_pitch, w_align, h_align, src_pitch_bytes, v_pitch,
 			readl(ovl + BG_OVL_DATAPATH_CON), readl(ovl + 0x02cU),
 			readl(ovl + BG_OVL_L0_CON + l_off), readl(ovl + BG_OVL_FBDC_CFG1));
-		return;
+		return true;
 	}
+
+	if (readl(ovl + 0x008U) & BIT(14))
+		g_disp->late_sof_cnt++;
 
 	if (con != g_disp->last_con || readl(ovl + BG_OVL_L0_CON + l_off) != con) {
 		writel(con, ovl + BG_OVL_L0_CON + l_off);
@@ -930,18 +954,43 @@ static void bg_ovl_program_fbdc(u64 buf_phys, const struct disp_input_config *cf
 					    l, cur_dp);
 		}
 	}
-	writel((h_align << 16) | w_align, ovl + BG_OVL_L0_SRC_SIZE + l_off);
-	writel((dst_y << 16) | dst_x, ovl + BG_OVL_L0_OFFSET + l_off);
-	writel(BIT(20) | ((pitch_x8 >> 16) & 0xfU),
-	       ovl + BG_OVL_L0_PITCH_MSB + l_off);
-	writel((old_pitch & 0xffff0000U) | (pitch_x8 & 0xffffU),
-	       ovl + BG_OVL_L0_PITCH + l_off);
-	writel(clip, ovl + BG_OVL_L0_CLIP + l_off);
-	writel(hdr_pitch, ovl + BG_OVL_L0_HDR_PITCH + l_off);
-	writel((u32)buf_phys, ovl + BG_OVL_L0_HDR_ADDR + l_off);
-	writel((u32)(buf_phys + hdr_off), ovl + BG_OVL_L0_ADDR + l_off);
+	{
+		u32 src_size = (h_align << 16) | w_align;
+		u32 dst_off = (dst_y << 16) | dst_x;
+		u32 pitch_msb = BIT(20) | ((pitch_x8 >> 16) & 0xfU);
+		u32 pitch_reg = (old_pitch & 0xffff0000U) | (pitch_x8 & 0xffffU);
+
+		if (src_size != g_disp->last_src_size) {
+			writel(src_size, ovl + BG_OVL_L0_SRC_SIZE + l_off);
+			g_disp->last_src_size = src_size;
+		}
+		if (dst_off != g_disp->last_dst_off) {
+			writel(dst_off, ovl + BG_OVL_L0_OFFSET + l_off);
+			g_disp->last_dst_off = dst_off;
+		}
+		if (pitch_msb != g_disp->last_pitch_msb) {
+			writel(pitch_msb, ovl + BG_OVL_L0_PITCH_MSB + l_off);
+			g_disp->last_pitch_msb = pitch_msb;
+		}
+		if (pitch_reg != g_disp->last_pitch_reg) {
+			writel(pitch_reg, ovl + BG_OVL_L0_PITCH + l_off);
+			g_disp->last_pitch_reg = pitch_reg;
+		}
+		if (clip != g_disp->last_clip) {
+			writel(clip, ovl + BG_OVL_L0_CLIP + l_off);
+			g_disp->last_clip = clip;
+		}
+		if (hdr_pitch != g_disp->last_hdr_pitch) {
+			writel(hdr_pitch, ovl + BG_OVL_L0_HDR_PITCH + l_off);
+			g_disp->last_hdr_pitch = hdr_pitch;
+		}
+		writel_relaxed((u32)buf_phys, ovl + BG_OVL_L0_HDR_ADDR + l_off);
+		writel_relaxed((u32)(buf_phys + hdr_off), ovl + BG_OVL_L0_ADDR + l_off);
+		wmb();
+	}
 	if (!(readl(ovl + 0x004U) & BIT(1)))
 		writel(BIT(1), ovl + 0x004U);
+	return true;
 }
 
 static void bg_disp_init_zc(void)
@@ -1494,11 +1543,18 @@ static long bg_disp_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 					if (acq) {
 						long wr = dma_fence_wait_timeout(acq, false,
 										 msecs_to_jiffies(200));
-						if (wr == 0)
+						g_disp->acq_wait_cnt++;
+						if (wr == 0) {
+							g_disp->acq_timeout_cnt++;
 							pr_warn_ratelimited("acquire fence timeout layer=%u idx=%u\n",
 									    ic->layer_id, ic->next_buff_idx);
+						}
 						dma_fence_put(acq);
+					} else {
+						g_disp->acq_none_cnt++;
 					}
+				} else {
+					g_disp->acq_none_cnt++;
 				}
 			}
 
