@@ -1180,7 +1180,7 @@ static int vcu_gce_cmd_flush(struct mtk_vcu *vcu,
 
 	/* err_cb handled in vcu_cmdq_rx_callback via data->sta */
 
-	pr_info("[VCU][%d] %s: buff %p type %d cnt %d order %d pkt %p hndl %llx %d %d\n",
+	vcu_dbg_log("[VCU][%d] %s: buff %p type %d cnt %d order %d pkt %p hndl %llx %d %d\n",
 		core_id, __func__, &vcu_ptr->gce_info[gce_idx].buff[gce_order],
 		buff.cmdq_buff.codec_type,
 		cmds->cmd_cnt, buff.cmdq_buff.flush_order, pkt_ptr,
