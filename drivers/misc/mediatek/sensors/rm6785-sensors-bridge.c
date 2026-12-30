@@ -887,6 +887,8 @@ static void sh_dispatch_work(struct work_struct *work)
 		memcpy_fromio(&unit, base + rp, SENSOR_DATA_SIZE);
 		dispatch_unit(s, &unit);
 		rp += SENSOR_DATA_SIZE;
+		if (rp >= fifo_sz)
+			rp = 0;
 	}
 	s->dbg_last_wp = wp;
 	s->dbg_last_rp = rp;
@@ -978,20 +980,27 @@ static void sh_init_work(struct work_struct *work)
 	void *virt = NULL;
 	int i, ret = -EIO;
 
+	u32 ring_bytes;
+
 	if (rm6785_scp_get_sens_mem(&s->fifo_phys, &virt, &s->fifo_size)) {
 		pr_err("no SCP sensor shared DRAM\n");
 		return;
 	}
+	/* Match vendor SCP_nanoHub: ring payload must be an exact multiple of
+	 * SENSOR_DATA_SIZE (44B) or SCP's wrap shifts wp off slot alignment.
+	 */
+	ring_bytes = ((u32)(s->fifo_size - sizeof(*s->fifo)) /
+		      SENSOR_DATA_SIZE) * SENSOR_DATA_SIZE;
 	s->fifo = (struct sh_sensor_fifo __iomem *)virt;
 	writel(0, &s->fifo->rp);
 	writel(0, &s->fifo->wp);
-	writel((u32)(s->fifo_size - sizeof(*s->fifo)), &s->fifo->fifo_size);
+	writel(ring_bytes, &s->fifo->fifo_size);
 	writel(0, &s->fifo->reserve);
 	dma_wmb();
 	dsb(sy);
 	req.action = SH_SET_CONFIG;
 	req.buffer_base = (u32)(s->fifo_phys & 0xffffffffU);
-	req.buffer_size = (u32)s->fifo_size;
+	req.buffer_size = (u32)(sizeof(*s->fifo) + ring_bytes);
 
 	for (i = 0; i < 10; i++) {
 		ret = sensor_ipi_req_rsp(s, &req, sizeof(req), NULL, 0);
