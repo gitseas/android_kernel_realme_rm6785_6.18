@@ -41,10 +41,12 @@
  */
 
 #include <linux/arm-smccc.h>
+#include <linux/cpu_pm.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/psci.h>
 #include <linux/suspend.h>
 
 #define MTK_SIP_KERNEL_SPM_SUSPEND_ARGS		0xc2000220	/* 0x82000220 | AARCH_BIT */
@@ -126,6 +128,14 @@ static unsigned int rm6785_spm_wake_src_clear;
 module_param(rm6785_spm_wake_src_clear, uint, 0644);
 MODULE_PARM_DESC(rm6785_spm_wake_src_clear, "Temporarily clear bits from PW_WAKE_SRC during legacy sleep");
 
+static bool rm6785_spm_use_psci;
+module_param(rm6785_spm_use_psci, bool, 0644);
+MODULE_PARM_DESC(rm6785_spm_use_psci, "Use vendor MTK_SUSPEND_MODE via psci_cpu_suspend_enter() instead of LEGACY_SLEEP");
+
+static unsigned int rm6785_spm_psci_state = 0x01010005;
+module_param(rm6785_spm_psci_state, uint, 0644);
+MODULE_PARM_DESC(rm6785_spm_psci_state, "PSCI CPU_SUSPEND state ID for MTK_SUSPEND_MODE (default 0x01010005)");
+
 static u32 rm6785_spm_sleep_cnt;
 static u32 rm6785_spm_last_wake_sta;
 static u32 rm6785_spm_last_timer_out;
@@ -143,12 +153,16 @@ static int rm6785_spm_suspend_enter(suspend_state_t state)
 	u32 timer_val = rm6785_spm_wake_sec * PCM_32K_TICKS_PER_SEC;
 	u32 wake_sta = 0, timer_out = 0, r12 = 0, r13 = 0, wake_misc = 0;
 	u32 irq_sta = 0, gic_sta = 0, md32_sta = 0, rsv6 = 0;
-	u32 orig_wsrc = 0, eff_wsrc = 0;
+	u32 orig_wsrc = 0, eff_wsrc = 0, eff_flags = rm6785_spm_flags;
+	int psci_ret = 0, pm_ret = 0;
 
 	if (state != PM_SUSPEND_MEM)
 		return -EINVAL;
 	if (!rm6785_spm_deep_en)
 		return -EOPNOTSUPP;
+
+	if (rm6785_spm_use_psci)
+		eff_flags &= ~SPM_FLAG_DISABLE_CPU_PDN;
 
 	arm_smccc_smc(MTK_SIP_KERNEL_SPM_GET_PWR_CTRL_ARGS,
 		      SPM_PWR_CTRL_SUSPEND, PW_WAKE_SRC, 0, 0, 0, 0, 0, &r_wsrc);
@@ -164,14 +178,25 @@ static int rm6785_spm_suspend_enter(suspend_state_t state)
 			      1, 30, 0, 0, 0, 0, &res);
 
 	arm_smccc_smc(MTK_SIP_KERNEL_SPM_SUSPEND_ARGS,
-		      rm6785_spm_flags, rm6785_spm_flags1,
+		      eff_flags, rm6785_spm_flags1,
 		      timer_val, 0, 0, 0, 0, &r_args);
-	arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_SUSPEND,
-		      0, 0, 0, 0, 0, 0, &r_susp);
-	arm_smccc_smc(MTK_SIP_KERNEL_SPM_LEGACY_SLEEP,
-		      0, 0, 0, 0, 0, 0, 0, &r_sleep);
-	arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_SUSPEND_FINISH,
-		      0, 0, 0, 0, 0, 0, &r_fin);
+	if (rm6785_spm_use_psci) {
+		r_susp.a0 = 0;
+		r_fin.a0 = 0;
+		pm_ret = cpu_pm_enter();
+		if (!pm_ret) {
+			psci_ret = psci_cpu_suspend_enter(rm6785_spm_psci_state);
+			cpu_pm_exit();
+		}
+		r_sleep.a0 = pm_ret ? pm_ret : psci_ret;
+	} else {
+		arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_SUSPEND,
+			      0, 0, 0, 0, 0, 0, &r_susp);
+		arm_smccc_smc(MTK_SIP_KERNEL_SPM_LEGACY_SLEEP,
+			      0, 0, 0, 0, 0, 0, 0, &r_sleep);
+		arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_SUSPEND_FINISH,
+			      0, 0, 0, 0, 0, 0, &r_fin);
+	}
 
 	if (rm6785_spm_use_wdt)
 		arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_PCM_WDT,
@@ -197,8 +222,9 @@ static int rm6785_spm_suspend_enter(suspend_state_t state)
 	rm6785_spm_last_timer_out = rsv6 ? rsv6 : timer_out;
 	rm6785_spm_sleep_cnt++;
 
-	pr_info("spm legacy sleep #%u done: flags=%#x/%#x wsrc=%#x->%#x timer=%u r12=%#x raw=%#x misc=%#x r13=%#x irq=%#x gic=%#x md32=%#x rsv6=%u (%u.%03us) tout=%u smc=%ld/%ld/%ld/%ld\n",
-		rm6785_spm_sleep_cnt, rm6785_spm_flags, rm6785_spm_flags1,
+	pr_info("spm %s #%u done: flags=%#x/%#x wsrc=%#x->%#x timer=%u r12=%#x raw=%#x misc=%#x r13=%#x irq=%#x gic=%#x md32=%#x rsv6=%u (%u.%03us) tout=%u smc=%ld/%ld/%ld/%ld\n",
+		rm6785_spm_use_psci ? "psci sleep" : "legacy sleep",
+		rm6785_spm_sleep_cnt, eff_flags, rm6785_spm_flags1,
 		orig_wsrc, eff_wsrc, timer_val, r12, wake_sta, wake_misc, r13,
 		irq_sta, gic_sta, md32_sta, rsv6,
 		rsv6 / PCM_32K_TICKS_PER_SEC,
