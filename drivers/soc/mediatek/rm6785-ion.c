@@ -217,6 +217,69 @@ struct bg_ion_mm_data {
 	};
 };
 
+/* 32-bit ARM EABI5 compat layouts (matching kernel-bakasu compat_ion.c) */
+struct bg_ion_compat_sys_cache_sync_param {
+	__s32 handle;
+	__u32 va;
+	__u32 size;
+	__u32 sync_type;
+	__u64 iova;
+};
+
+struct bg_ion_compat_sys_get_phys_param {
+	__s32 handle;
+	__u32 phy_addr;
+	__u32 len;
+};
+
+struct bg_ion_compat_dma_param {
+	__s32 handle;
+	__u32 va;
+	__u32 size;
+	__s32 dma_type;
+	__s32 dma_dir;
+};
+
+struct bg_ion_compat_sys_data {
+	__u32 sys_cmd;
+	union {
+		struct bg_ion_compat_sys_cache_sync_param cache_sync_param;
+		struct bg_ion_compat_sys_get_phys_param get_phys_param;
+		__u32 get_client_param;
+		char client_name[48];
+		struct bg_ion_compat_dma_param dma_param;
+	};
+};
+
+struct bg_ion_compat_mm_config_buffer_param {
+	__s32 handle;
+	__s32 module_id;
+	__u32 security;
+	__u32 coherent;
+	__u32 reserve_iova_start;
+	__u32 reserve_iova_end;
+};
+
+struct bg_ion_compat_mm_get_iova_param {
+	__s32 handle;
+	__s32 module_id;
+	__u32 security;
+	__u32 coherent;
+	__u32 reserve_iova_start;
+	__u32 reserve_iova_end;
+	__u64 phy_addr;
+	__u32 len;
+};
+
+struct bg_ion_compat_mm_data {
+	__u32 mm_cmd;
+	__u32 _pad0; /* ARM32 EABI aligns union containing u64 to 8 bytes */
+	union {
+		struct bg_ion_compat_mm_config_buffer_param config_buffer_param;
+		struct bg_ion_compat_mm_get_iova_param get_phys_param;
+	};
+};
+
 /* M4U 3.2 bridge (defined in drivers/soc/mediatek/camera/m4u/m4u.c) */
 #define BG_M4U_FLAGS_SG_READY	(1 << 4)
 struct port_mva_info_t {
@@ -838,9 +901,10 @@ static long bg_ion_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case ION_IOC_CUSTOM:
 	case ION_IOC_COMPAT_CUSTOM: {
 		struct ion_custom_data custom;
+		bool is_compat = (cmd == ION_IOC_COMPAT_CUSTOM);
 		void __user *carg;
 
-		if (cmd == ION_IOC_COMPAT_CUSTOM) {
+		if (is_compat) {
 			struct ion_compat_custom_data c32;
 
 			if (copy_from_user(&c32, uarg, sizeof(c32)))
@@ -855,11 +919,46 @@ static long bg_ion_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 		if (custom.cmd == BG_ION_CMD_SYSTEM) {
 			struct bg_ion_sys_data sdata;
+			struct bg_ion_compat_sys_data sdata32;
 			struct dma_buf *dmabuf = NULL;
 			struct bg_ion_buf *buf;
 
-			if (copy_from_user(&sdata, carg, sizeof(sdata)))
-				return -EFAULT;
+			if (is_compat) {
+				__u32 sys_cmd;
+
+				if (copy_from_user(&sys_cmd, carg, sizeof(sys_cmd)))
+					return -EFAULT;
+				memset(&sdata, 0, sizeof(sdata));
+				sdata.sys_cmd = sys_cmd;
+				if (sys_cmd == BG_ION_SYS_GET_PHYS) {
+					if (copy_from_user(&sdata32.get_phys_param,
+							   (u8 __user *)carg + offsetof(struct bg_ion_compat_sys_data, get_phys_param),
+							   sizeof(sdata32.get_phys_param)))
+						return -EFAULT;
+					sdata.get_phys_param.handle = sdata32.get_phys_param.handle;
+				} else if (sys_cmd == BG_ION_SYS_CACHE_SYNC) {
+					if (copy_from_user(&sdata32.cache_sync_param,
+							   (u8 __user *)carg + offsetof(struct bg_ion_compat_sys_data, cache_sync_param),
+							   sizeof(sdata32.cache_sync_param)))
+						return -EFAULT;
+					sdata.cache_sync_param.handle = sdata32.cache_sync_param.handle;
+					sdata.cache_sync_param.size = sdata32.cache_sync_param.size;
+					sdata.cache_sync_param.sync_type = sdata32.cache_sync_param.sync_type;
+					sdata.cache_sync_param.iova = sdata32.cache_sync_param.iova;
+				} else if (sys_cmd == BG_ION_SYS_DMA_OP) {
+					if (copy_from_user(&sdata32.dma_param,
+							   (u8 __user *)carg + offsetof(struct bg_ion_compat_sys_data, dma_param),
+							   sizeof(sdata32.dma_param)))
+						return -EFAULT;
+					sdata.dma_param.handle = sdata32.dma_param.handle;
+					sdata.dma_param.size = sdata32.dma_param.size;
+					sdata.dma_param.dma_type = sdata32.dma_param.dma_type;
+					sdata.dma_param.dma_dir = sdata32.dma_param.dma_dir;
+				}
+			} else {
+				if (copy_from_user(&sdata, carg, sizeof(sdata)))
+					return -EFAULT;
+			}
 
 			if (sdata.sys_cmd == BG_ION_SYS_GET_PHYS) {
 				dmabuf = bg_ion_get_handle_dmabuf(client,
@@ -898,6 +997,16 @@ static long bg_ion_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 				sdata.get_phys_param.len = buf->size;
 				mutex_unlock(&buf->mva_lock);
 				dma_buf_put(dmabuf);
+				if (is_compat) {
+					sdata32.get_phys_param.handle = sdata.get_phys_param.handle;
+					sdata32.get_phys_param.phy_addr = (__u32)sdata.get_phys_param.phy_addr;
+					sdata32.get_phys_param.len = (__u32)sdata.get_phys_param.len;
+					if (copy_to_user((u8 __user *)carg + offsetof(struct bg_ion_compat_sys_data, get_phys_param),
+							 &sdata32.get_phys_param,
+							 sizeof(sdata32.get_phys_param)))
+						return -EFAULT;
+					return 0;
+				}
 				if (copy_to_user(carg, &sdata, sizeof(sdata)))
 					return -EFAULT;
 				return 0;
@@ -962,11 +1071,36 @@ static long bg_ion_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 		if (custom.cmd == BG_ION_CMD_MULTIMEDIA) {
 			struct bg_ion_mm_data mdata;
+			struct bg_ion_compat_mm_data mdata32;
 			struct dma_buf *dmabuf = NULL;
 			struct bg_ion_buf *buf;
 
-			if (copy_from_user(&mdata, carg, sizeof(mdata)))
-				return -EFAULT;
+			if (is_compat) {
+				if (copy_from_user(&mdata32, carg, sizeof(mdata32)))
+					return -EFAULT;
+				memset(&mdata, 0, sizeof(mdata));
+				mdata.mm_cmd = mdata32.mm_cmd;
+				if (mdata.mm_cmd == BG_ION_MM_CONFIG_BUFFER ||
+				    mdata.mm_cmd == BG_ION_MM_CONFIG_BUFFER_EXT) {
+					mdata.config_buffer_param.handle = mdata32.config_buffer_param.handle;
+					mdata.config_buffer_param.module_id = mdata32.config_buffer_param.module_id;
+					mdata.config_buffer_param.security = mdata32.config_buffer_param.security;
+					mdata.config_buffer_param.coherent = mdata32.config_buffer_param.coherent;
+					mdata.config_buffer_param.reserve_iova_start = mdata32.config_buffer_param.reserve_iova_start;
+					mdata.config_buffer_param.reserve_iova_end = mdata32.config_buffer_param.reserve_iova_end;
+				} else if (mdata.mm_cmd == BG_ION_MM_GET_IOVA ||
+					   mdata.mm_cmd == BG_ION_MM_GET_IOVA_EXT) {
+					mdata.get_phys_param.handle = mdata32.get_phys_param.handle;
+					mdata.get_phys_param.module_id = mdata32.get_phys_param.module_id;
+					mdata.get_phys_param.security = mdata32.get_phys_param.security;
+					mdata.get_phys_param.coherent = mdata32.get_phys_param.coherent;
+					mdata.get_phys_param.reserve_iova_start = mdata32.get_phys_param.reserve_iova_start;
+					mdata.get_phys_param.reserve_iova_end = mdata32.get_phys_param.reserve_iova_end;
+				}
+			} else {
+				if (copy_from_user(&mdata, carg, sizeof(mdata)))
+					return -EFAULT;
+			}
 
 			if (mdata.mm_cmd == BG_ION_MM_CONFIG_BUFFER ||
 			    mdata.mm_cmd == BG_ION_MM_CONFIG_BUFFER_EXT) {
@@ -988,6 +1122,9 @@ static long bg_ion_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 				dmabuf = bg_ion_get_handle_dmabuf(client,
 							mdata.get_phys_param.handle);
 				if (!dmabuf || dmabuf->ops != &bg_ion_dmabuf_ops) {
+					pr_warn_ratelimited("rm6785-ion: GET_IOVA non-ion dmabuf=%p ops=%ps compat=%d handle=%d\n",
+							    dmabuf, dmabuf ? dmabuf->ops : NULL,
+							    is_compat, mdata.get_phys_param.handle);
 					if (dmabuf)
 						dma_buf_put(dmabuf);
 					return -EINVAL;
@@ -1001,6 +1138,7 @@ static long bg_ion_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 					if (sgt && !sg_alloc_table_from_pages(sgt, buf->pages,
 							buf->nr_pages, 0, buf->size, GFP_KERNEL)) {
 						int mid = mdata.get_phys_param.module_id;
+						int mret;
 
 						if (mid < 0)
 							mid = (buf->m4u_module_id >= 0) ?
@@ -1012,12 +1150,15 @@ static long bg_ion_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 						pi.iova_start = mdata.get_phys_param.reserve_iova_start;
 						pi.iova_end = mdata.get_phys_param.reserve_iova_end;
 						pi.flags = BG_M4U_FLAGS_SG_READY;
-						if (!m4u_alloc_mva_sg(&pi, sgt) && pi.mva) {
+						mret = m4u_alloc_mva_sg(&pi, sgt);
+						if (!mret && pi.mva) {
 							buf->m4u_sgt = sgt;
 							buf->mva = pi.mva;
 							buf->m4u_module_id = pi.emoduleid;
 							buf->m4u_mapped = true;
 						} else {
+							pr_warn_ratelimited("rm6785-ion: m4u_alloc_mva_sg failed ret=%d mva=%#x mid=%d sz=%zu\n",
+									    mret, pi.mva, mid, buf->size);
 							sg_free_table(sgt);
 							kfree(sgt);
 						}
@@ -1029,6 +1170,15 @@ static long bg_ion_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 				mdata.get_phys_param.len = buf->size;
 				mutex_unlock(&buf->mva_lock);
 				dma_buf_put(dmabuf);
+				if (is_compat) {
+					mdata32.get_phys_param.phy_addr = mdata.get_phys_param.phy_addr;
+					mdata32.get_phys_param.len = (__u32)mdata.get_phys_param.len;
+					if (copy_to_user((u8 __user *)carg + offsetof(struct bg_ion_compat_mm_data, get_phys_param),
+							 &mdata32.get_phys_param,
+							 sizeof(mdata32.get_phys_param)))
+						return -EFAULT;
+					return 0;
+				}
 				if (copy_to_user(carg, &mdata, sizeof(mdata)))
 					return -EFAULT;
 				return 0;
