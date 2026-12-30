@@ -119,6 +119,11 @@ int iterate_fd(struct files_struct *, unsigned,
 
 extern int close_fd(unsigned int fd);
 extern struct file *file_close_fd(unsigned int fd);
+#ifdef CONFIG_RM6785_VCODEC
+extern int rm6785_task_install_fd(struct task_struct *task, struct file *file,
+				  unsigned int flags, unsigned long nofile);
+extern int rm6785_task_close_fd(struct task_struct *task, unsigned int fd);
+#endif
 
 extern struct kmem_cache *files_cachep;
 

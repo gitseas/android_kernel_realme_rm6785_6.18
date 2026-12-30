@@ -7,6 +7,9 @@
 
 #include <linux/export.h>
 #include <media/v4l2-ctrls.h>
+#ifdef CONFIG_RM6785_VCODEC
+#include "../platform/mtk-vcodec/mtk_v4l2_compat.h"
+#endif
 
 /*
  * Returns NULL or a character pointer array containing the menu for
@@ -1206,6 +1209,30 @@ const char *v4l2_ctrl_get_name(u32 id)
 	case V4L2_CID_DETECT_MD_GLOBAL_THRESHOLD: return "MD Global Threshold";
 	case V4L2_CID_DETECT_MD_THRESHOLD_GRID:	return "MD Threshold Grid";
 	case V4L2_CID_DETECT_MD_REGION_GRID:	return "MD Region Grid";
+#ifdef CONFIG_RM6785_VCODEC
+	case V4L2_CID_MPEG_MTK_FRAME_INTERVAL:	return "Video frame interval";
+	case V4L2_CID_MPEG_MTK_DECODE_MODE:	return "Video decode mode";
+	case V4L2_CID_MPEG_MTK_FRAME_SIZE:	return "Video frame size";
+	case V4L2_CID_MPEG_MTK_FIXED_MAX_FRAME_BUFFER:
+		return "Video fixed maximum frame size";
+	case V4L2_CID_MPEG_MTK_CRC_PATH:	return "Video crc path";
+	case V4L2_CID_MPEG_MTK_GOLDEN_PATH:	return "Video golden path";
+	case V4L2_CID_MPEG_MTK_SET_WAIT_KEY_FRAME: return "Wait key frame";
+	case V4L2_CID_MPEG_MTK_OPERATING_RATE:	return "Vdec Operating Rate";
+	case V4L2_CID_MPEG_MTK_REAL_TIME_PRIORITY: return "Vdec Realtime Priority";
+	case V4L2_CID_MPEG_MTK_ASPECT_RATIO:	return "Video aspect ratio";
+	case V4L2_CID_MPEG_MTK_SEC_DECODE:	return "Video Sec Decode path";
+	case V4L2_CID_MPEG_MTK_SEC_ENCODE:	return "Video Sec Encode path";
+	case V4L2_CID_MPEG_MTK_FIX_BUFFERS:	return "Video fix buffers";
+	case V4L2_CID_MPEG_MTK_FIX_BUFFERS_SVP:	return "Video fix buffers for svp";
+	case V4L2_CID_MPEG_MTK_QUEUED_FRAMEBUF_COUNT:
+		return "Video queued frame buf count";
+	case V4L2_CID_MPEG_MTK_ENCODE_RC_I_FRAME_QP: return "I-Frame QP Value";
+	case V4L2_CID_MPEG_MTK_ENCODE_RC_P_FRAME_QP: return "P-Frame QP Value";
+	case V4L2_CID_MPEG_MTK_ENCODE_RC_B_FRAME_QP: return "B-Frame QP Value";
+	case V4L2_CID_MPEG_MTK_LOG:		return "Video Log";
+	case V4L2_CID_MPEG_MTK_GET_LOG:		return "Get Video Log";
+#endif
 
 	/* Stateless Codec controls */
 	/* Keep the order of the 'case's the same as in v4l2-controls.h! */
@@ -1256,6 +1283,40 @@ void v4l2_ctrl_fill(u32 id, const char **name, enum v4l2_ctrl_type *type,
 	*flags = 0;
 
 	switch (id) {
+#ifdef CONFIG_RM6785_VCODEC
+	case V4L2_CID_MPEG_MTK_FRAME_INTERVAL:
+	case V4L2_CID_MPEG_MTK_ASPECT_RATIO:
+	case V4L2_CID_MPEG_MTK_FIX_BUFFERS:
+	case V4L2_CID_MPEG_MTK_FIX_BUFFERS_SVP:
+		*type = V4L2_CTRL_TYPE_INTEGER;
+		*flags |= V4L2_CTRL_FLAG_READ_ONLY;
+		break;
+	case V4L2_CID_MPEG_MTK_DECODE_MODE:
+	case V4L2_CID_MPEG_MTK_FRAME_SIZE:
+	case V4L2_CID_MPEG_MTK_FIXED_MAX_FRAME_BUFFER:
+	case V4L2_CID_MPEG_MTK_SET_WAIT_KEY_FRAME:
+	case V4L2_CID_MPEG_MTK_OPERATING_RATE:
+	case V4L2_CID_MPEG_MTK_REAL_TIME_PRIORITY:
+	case V4L2_CID_MPEG_MTK_SEC_DECODE:
+	case V4L2_CID_MPEG_MTK_SEC_ENCODE:
+	case V4L2_CID_MPEG_MTK_QUEUED_FRAMEBUF_COUNT:
+		*type = V4L2_CTRL_TYPE_INTEGER;
+		*flags |= V4L2_CTRL_FLAG_WRITE_ONLY;
+		break;
+	case V4L2_CID_MPEG_MTK_CRC_PATH:
+	case V4L2_CID_MPEG_MTK_GOLDEN_PATH:
+	case V4L2_CID_MPEG_MTK_LOG:
+		*type = V4L2_CTRL_TYPE_STRING;
+		*flags |= V4L2_CTRL_FLAG_WRITE_ONLY;
+		break;
+	case V4L2_CID_MPEG_MTK_GET_LOG:
+		*type = V4L2_CTRL_TYPE_STRING;
+		*flags |= V4L2_CTRL_FLAG_READ_ONLY | V4L2_CTRL_FLAG_VOLATILE;
+		*min = 0;
+		*max = 1024;
+		*step = 1;
+		break;
+#endif
 	case V4L2_CID_AUDIO_MUTE:
 	case V4L2_CID_AUDIO_LOUDNESS:
 	case V4L2_CID_AUTO_WHITE_BALANCE:

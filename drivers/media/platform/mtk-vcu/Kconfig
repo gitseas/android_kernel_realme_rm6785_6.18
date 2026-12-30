@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0
+config RM6785_VCU
+	bool "MediaTek MT6785 VCU driver (vendor ABI for vpud)"
+	depends on ARCH_MEDIATEK && MTK_CMDQ
+	select VIDEOBUF2_DMA_CONTIG
+	default y
+	help
+	  Ports the MT6785 MediaTek Video Communication Unit (/dev/vcu) driver
+	  compatible with the stock vendor vpud daemon.
