@@ -77,6 +77,25 @@ void rm6785_set_cam_iommu_dev(struct device *dev)
 		dev_name(dev), iommu_get_domain_for_dev(dev));
 }
 
+void rm6785_set_cam_iommu_dev_if_unset(struct device *dev)
+{
+	unsigned long flags;
+	bool set = false;
+
+	if (!dev || !iommu_get_domain_for_dev(dev))
+		return;
+	dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	spin_lock_irqsave(&g_cam_iommu_lock, flags);
+	if (!g_cam_iommu_dev) {
+		g_cam_iommu_dev = dev;
+		set = true;
+	}
+	spin_unlock_irqrestore(&g_cam_iommu_lock, flags);
+	if (set)
+		pr_info("rm6785-m4u-bridge: registered fallback IOMMU consumer %s (domain=%p)\n",
+			dev_name(dev), iommu_get_domain_for_dev(dev));
+}
+
 phys_addr_t rm6785_cam_iova_to_phys(unsigned int iova)
 {
 	struct device *dev;
