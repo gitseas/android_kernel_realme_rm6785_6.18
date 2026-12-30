@@ -107,7 +107,7 @@ static int mp2650_ac_get_prop(struct power_supply *psy,
 		return 0;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
-		val->intval = is_ac ? READ_ONCE(mp->ibus_max_ua) : 0;
+		val->intval = is_ac ? READ_ONCE(mp->ibus_max_ua) / 1000 : 0;
 		return 0;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
@@ -131,7 +131,7 @@ static int mp2650_usb_get_prop(struct power_supply *psy,
 		return 0;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
-		val->intval = is_usb ? READ_ONCE(mp->ibus_max_ua) : 0;
+		val->intval = is_usb ? READ_ONCE(mp->ibus_max_ua) / 1000 : 0;
 		return 0;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
