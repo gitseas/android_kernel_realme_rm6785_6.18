@@ -84,6 +84,7 @@ struct oplus_mp2650 {
 	int last_en;
 	bool chg_full;
 	int full_cnt;
+	bool fast_chg;
 };
 
 static enum power_supply_property mp2650_mirror_props[] = {
@@ -414,6 +415,7 @@ static void mp2650_select_limits(struct oplus_mp2650 *mp,
 	if (!online) {
 		mp->chg_full = false;
 		mp->full_cnt = 0;
+		mp->fast_chg = true;
 	} else {
 		bool hw_term = (st >= 0 &&
 				(st & MP2650_STAT_CHG_MASK) == MP2650_STAT_CHG_TERM &&
@@ -491,14 +493,24 @@ static void mp2650_select_limits(struct oplus_mp2650 *mp,
 	/* Cap input current at vendor 20684 PD/QC limit (2000 mA). */
 	*iin_ma = mp2650_round_50(clamp(ibus_max_ua / 1000, 500, 2000));
 
-	/* Match vendor oppo6785_20684_charger.dtsi:
-	 *   9V PD (soc < 80% and cell < 4320 mV): up to 2000 mA into 2S pack (~16 W)
-	 *   5V wall / taper:                      up to 1000 mA into 2S pack (~8 W)
+	/* Match vendor oppo6785_20684_charger.dtsi with hysteresis to stop
+	 * 1000 <-> 1750 mA oscillation and PD VBUS renegotiation loops:
+	 *   9V PD: stay up to 2000 mA until soc >= 75% or cell >= 4300 mV;
+	 *          only re-enter 2000 mA once soc <= 70% and cell <= 4150 mV.
 	 */
-	if (vbus_max_uv >= 8500000 && (!bq_ok || (bq.soc < 80 && cell_mv < 4320)))
-		max_ichg_ma = 2000;
-	else
+	if (vbus_max_uv >= 8500000) {
+		if (!bq_ok) {
+			mp->fast_chg = true;
+		} else if (mp->fast_chg && (bq.soc >= 75 || cell_mv >= 4300)) {
+			mp->fast_chg = false;
+		} else if (!mp->fast_chg && bq.soc <= 70 && cell_mv <= 4150) {
+			mp->fast_chg = true;
+		}
+		max_ichg_ma = mp->fast_chg ? 2000 : 1000;
+	} else {
+		mp->fast_chg = false;
 		max_ichg_ma = 1000;
+	}
 
 	/* Estimate safe 2S charge current at ~85% buck-boost efficiency. */
 	budget_ma = (((vbus_max_uv / 1000) * (*iin_ma)) / 100 * 85) / pack_mv;
