@@ -22,6 +22,7 @@
 #include <linux/iosys-map.h>
 #include <linux/ktime.h>
 #include <linux/mm.h>
+#include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
@@ -41,6 +42,10 @@ extern void put_fb_info(struct fb_info *fb_info);
 #define bg_diag_log pr_info
 static atomic_t g_screen_on = ATOMIC_INIT(1);
 static inline bool bg_screen_is_on(void) { return atomic_read(&g_screen_on) != 0; }
+static bool rm6785_disp_extra_rf_hold = true;
+module_param(rm6785_disp_extra_rf_hold, bool, 0644);
+MODULE_PARM_DESC(rm6785_disp_extra_rf_hold,
+		 "Hold previous release fence one extra VSYNC to prevent overwrite on missed SOF");
 
 #define DISP_SESSION_DEVICE	"mtk_disp_mgr"
 #define DISP_NO_ION_FD		((int)(~0U >> 1))
@@ -424,6 +429,17 @@ struct bg_buf_slot {
 	struct dma_fence *fence;
 };
 
+struct bg_pending_frame {
+	bool valid;
+	dma_addr_t iova;
+	struct disp_input_config cfg;
+	u32 src_w;
+	u32 src_h;
+	u32 src_pitch_bytes;
+	struct dma_fence *pf;
+	struct dma_fence *rf;
+};
+
 struct bg_disp_state {
 	dev_t devno;
 	struct cdev cdev;
@@ -444,6 +460,8 @@ struct bg_disp_state {
 	bool zc_init_done;
 	u32 last_con;
 	dma_addr_t last_iova;
+	dma_addr_t active_iova;
+	dma_addr_t prev_iova;
 	struct device *ovl_dev;
 	struct dma_buf *zc_buf[BG_ZC_RING_SIZE];
 	struct dma_buf_attachment *zc_att[BG_ZC_RING_SIZE];
@@ -466,6 +484,8 @@ struct bg_disp_state {
 	struct dma_fence *pending_present_fence;
 	struct dma_fence *pending_release_fence;
 	struct dma_fence *active_release_fence;
+	struct dma_fence *prev_release_fence;
+	struct bg_pending_frame pending_frame;
 
 	struct hrtimer vsync_timer;
 	wait_queue_head_t vsync_wq;
@@ -529,28 +549,137 @@ static int bg_create_sync_fence(struct dma_fence **out_fence, u32 seqno)
 	return fd;
 }
 
-static void bg_signal_vsync_fences(struct bg_disp_state *d, ktime_t ts)
+static void bg_ovl_program_fbdc(u64 buf_phys, const struct disp_input_config *cfg,
+				u32 src_w, u32 src_h, u32 src_pitch_bytes);
+
+static void bg_signal_vsync_fences(struct bg_disp_state *d, ktime_t ts,
+				   bool commit_pending)
 {
-	struct dma_fence *pf = NULL, *rf = NULL;
+	struct dma_fence *pf = NULL, *pf2 = NULL, *rf = NULL, *rf_extra = NULL;
 	unsigned long flags;
+	bool programmed = false;
+	dma_addr_t p_iova = 0;
+	u32 p_fmt = 0, p_w = 0, p_h = 0, p_pitch = 0;
 
 	spin_lock_irqsave(&d->fence_lock, flags);
-	pf = d->pending_present_fence;
-	d->pending_present_fence = NULL;
-	if (pf)
-		dma_fence_signal_timestamp_locked(pf, ts);
-	/* Previous frame is no longer being scanned out by OVL0; release it now. */
-	rf = d->active_release_fence;
-	d->active_release_fence = d->pending_release_fence;
-	d->pending_release_fence = NULL;
-	if (rf)
-		dma_fence_signal_timestamp_locked(rf, ts);
+	if (commit_pending && d->pending_frame.valid && d->ovl_regs) {
+		struct bg_pending_frame p = d->pending_frame;
+
+		d->pending_frame.valid = false;
+		d->pending_frame.pf = NULL;
+		d->pending_frame.rf = NULL;
+
+		bg_ovl_program_fbdc((u64)p.iova, &p.cfg,
+				    p.src_w, p.src_h, p.src_pitch_bytes);
+		wmb();
+		d->prev_iova = d->active_iova;
+		d->active_iova = p.iova;
+		d->last_iova = p.iova;
+		p_iova = p.iova;
+		p_fmt = p.cfg.src_fmt;
+		p_w = p.src_w;
+		p_h = p.src_h;
+		p_pitch = p.src_pitch_bytes;
+		programmed = true;
+
+		pf = d->pending_present_fence;
+		d->pending_present_fence = NULL;
+		pf2 = p.pf;
+		if (pf)
+			dma_fence_signal_timestamp_locked(pf, ts);
+		if (pf2)
+			dma_fence_signal_timestamp_locked(pf2, ts);
+
+		if (rm6785_disp_extra_rf_hold) {
+			rf = d->prev_release_fence;
+			d->prev_release_fence = d->active_release_fence;
+			d->active_release_fence = p.rf;
+		} else {
+			rf = d->active_release_fence;
+			d->active_release_fence = p.rf;
+			rf_extra = d->prev_release_fence;
+			d->prev_release_fence = NULL;
+		}
+		if (rf)
+			dma_fence_signal_timestamp_locked(rf, ts);
+		if (rf_extra)
+			dma_fence_signal_timestamp_locked(rf_extra, ts);
+	} else {
+		pf = d->pending_present_fence;
+		d->pending_present_fence = NULL;
+		if (pf)
+			dma_fence_signal_timestamp_locked(pf, ts);
+
+		/* Always retire prev_release_fence after its extra VSYNC margin. */
+		rf = d->prev_release_fence;
+		d->prev_release_fence = NULL;
+		if (rf)
+			dma_fence_signal_timestamp_locked(rf, ts);
+
+		/* Non-AFBC fallback path uses pending_release_fence directly. */
+		if (d->pending_release_fence) {
+			rf_extra = d->active_release_fence;
+			d->active_release_fence = d->pending_release_fence;
+			d->pending_release_fence = NULL;
+			if (rf_extra)
+				dma_fence_signal_timestamp_locked(rf_extra, ts);
+		}
+	}
 	spin_unlock_irqrestore(&d->fence_lock, flags);
 
 	if (pf)
 		dma_fence_put(pf);
+	if (pf2)
+		dma_fence_put(pf2);
 	if (rf)
 		dma_fence_put(rf);
+	if (rf_extra)
+		dma_fence_put(rf_extra);
+
+	if (programmed) {
+		d->frame_count++;
+		if (d->frame_count == 1 || d->frame_count == 5 ||
+		    (d->frame_count % 300) == 0)
+			pr_info("presented VBLANK-atomic AFBC frame #%llu iova=%pad fmt=%#x %ux%u pitch=%u\n",
+				d->frame_count, &p_iova, p_fmt, p_w, p_h, p_pitch);
+	}
+}
+
+static void bg_flush_all_fences(struct bg_disp_state *d, ktime_t ts)
+{
+	struct dma_fence *f[6] = { NULL };
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&d->fence_lock, flags);
+	if (d->pending_frame.valid) {
+		f[0] = d->pending_frame.pf;
+		f[1] = d->pending_frame.rf;
+		d->pending_frame.valid = false;
+		d->pending_frame.pf = NULL;
+		d->pending_frame.rf = NULL;
+	}
+	f[2] = d->pending_present_fence;
+	d->pending_present_fence = NULL;
+	f[3] = d->pending_release_fence;
+	d->pending_release_fence = NULL;
+	f[4] = d->active_release_fence;
+	d->active_release_fence = NULL;
+	f[5] = d->prev_release_fence;
+	d->prev_release_fence = NULL;
+	d->active_iova = 0;
+	d->prev_iova = 0;
+
+	for (i = 0; i < ARRAY_SIZE(f); i++) {
+		if (f[i])
+			dma_fence_signal_timestamp_locked(f[i], ts);
+	}
+	spin_unlock_irqrestore(&d->fence_lock, flags);
+
+	for (i = 0; i < ARRAY_SIZE(f); i++) {
+		if (f[i])
+			dma_fence_put(f[i]);
+	}
 }
 
 static irqreturn_t __maybe_unused bg_rdma_vsync_isr(int irq, void *dev_id)
@@ -567,7 +696,7 @@ static irqreturn_t __maybe_unused bg_rdma_vsync_isr(int irq, void *dev_id)
 
 		d->vsync_ts = now;
 		WRITE_ONCE(d->hw_vsync_last_ns, now);
-		bg_signal_vsync_fences(d, now_kt);
+		bg_signal_vsync_fences(d, now_kt, bg_screen_is_on());
 		atomic_inc(&d->vsync_cnt);
 		wake_up_interruptible_all(&d->vsync_wq);
 	}
@@ -587,7 +716,7 @@ void rm6785_disp_hw_vsync(void)
 	now = ktime_to_ns(now_kt);
 	d->vsync_ts = now;
 	WRITE_ONCE(d->hw_vsync_last_ns, now);
-	bg_signal_vsync_fences(d, now_kt);
+	bg_signal_vsync_fences(d, now_kt, bg_screen_is_on());
 	atomic_inc(&d->vsync_cnt);
 	wake_up_interruptible_all(&d->vsync_wq);
 }
@@ -601,7 +730,7 @@ static enum hrtimer_restart bg_vsync_cb(struct hrtimer *t)
 	u64 period_ns = bg_screen_is_on() ? BG_DISP_VSYNC_NS : 250000000ULL;
 
 	if (bg_screen_is_on()) {
-		if (now - READ_ONCE(d->hw_vsync_last_ns) < 40000000ULL) {
+		if (now - READ_ONCE(d->hw_vsync_last_ns) < 100000000ULL) {
 			/* Real hardware OVL0/RDMA0 VSYNC is active — stay quiet. */
 			hrtimer_forward_now(t, ns_to_ktime(100000000ULL));
 			return HRTIMER_RESTART;
@@ -612,7 +741,7 @@ static enum hrtimer_restart bg_vsync_cb(struct hrtimer *t)
 	}
 
 	d->vsync_ts = now;
-	bg_signal_vsync_fences(d, now_kt);
+	bg_signal_vsync_fences(d, now_kt, bg_screen_is_on());
 	atomic_inc(&d->vsync_cnt);
 	wake_up_interruptible_all(&d->vsync_wq);
 	hrtimer_forward(t, now_kt, ns_to_ktime(period_ns));
@@ -634,10 +763,11 @@ void begonia_disp_set_screen(bool on)
 			writel(0, d->rdma_regs + 0x004U); /* clear pending status */
 		}
 		hrtimer_cancel(&d->vsync_timer);
-		bg_signal_vsync_fences(d, ktime_get());
+		bg_flush_all_fences(d, ktime_get());
 		wake_up_interruptible_all(&d->vsync_wq);
 	} else {
 		atomic_set(&g_screen_on, 1);
+		WRITE_ONCE(d->hw_vsync_last_ns, ktime_get_ns());
 		if (d->rdma_regs) {
 			writel(0, d->rdma_regs + 0x004U);
 			writel(BIT(1), d->rdma_regs + 0x000U); /* RDMA_FRAME_START */
@@ -857,17 +987,20 @@ static void bg_disp_init_zc(void)
 	}
 }
 
-static bool bg_present_afbc_iommu(struct dma_buf *dmabuf,
-				  const struct disp_input_config *cfg)
+static bool bg_prepare_afbc_iommu(struct dma_buf *dmabuf,
+				  const struct disp_input_config *cfg,
+				  dma_addr_t *iova_out, u32 *w_out,
+				  u32 *h_out, u32 *pitch_out)
 {
 	struct dma_buf_attachment *att = NULL;
 	struct sg_table *sgt = NULL;
 	struct dma_buf *old_buf = NULL;
 	struct dma_buf_attachment *old_att = NULL;
 	struct sg_table *old_sgt = NULL;
-	dma_addr_t iova = 0;
+	dma_addr_t iova = 0, act_iova, prev_iova, pend_iova;
+	unsigned long flags;
 	u32 src_w, src_h, src_pitch_px, src_pitch_bytes;
-	int i, slot = -1;
+	int i, tries, slot = -1;
 
 	bg_disp_init_zc();
 	if (!g_disp->ovl_dev || !g_disp->ovl_regs)
@@ -905,13 +1038,32 @@ static bool bg_present_afbc_iommu(struct dma_buf *dmabuf,
 		iova = sg_dma_address(sgt->sgl);
 		get_dma_buf(dmabuf);
 
+		spin_lock_irqsave(&g_disp->fence_lock, flags);
+		act_iova = g_disp->active_iova;
+		prev_iova = g_disp->prev_iova;
+		pend_iova = g_disp->pending_frame.valid ? g_disp->pending_frame.iova : 0;
+		spin_unlock_irqrestore(&g_disp->fence_lock, flags);
+
 		mutex_lock(&g_disp->lock);
-		slot = g_disp->zc_idx & (BG_ZC_RING_SIZE - 1);
-		if (g_disp->zc_iova[slot] && g_disp->zc_iova[slot] == g_disp->last_iova) {
-			g_disp->zc_idx++;
+		for (tries = 0; tries < BG_ZC_RING_SIZE; tries++) {
+			dma_addr_t cand;
+
 			slot = g_disp->zc_idx & (BG_ZC_RING_SIZE - 1);
+			g_disp->zc_idx++;
+			cand = g_disp->zc_iova[slot];
+			if (!cand || (cand != act_iova && cand != prev_iova &&
+				      cand != pend_iova && cand != g_disp->last_iova))
+				break;
 		}
-		g_disp->zc_idx++;
+		if (tries == BG_ZC_RING_SIZE) {
+			mutex_unlock(&g_disp->lock);
+			dma_buf_unmap_attachment_unlocked(att, sgt, DMA_TO_DEVICE);
+			dma_buf_detach(dmabuf, att);
+			dma_buf_put(dmabuf);
+			pr_warn_ratelimited("AFBC zc ring full (all %d slots pinned)\n",
+					    BG_ZC_RING_SIZE);
+			return false;
+		}
 		old_buf = g_disp->zc_buf[slot];
 		old_att = g_disp->zc_att[slot];
 		old_sgt = g_disp->zc_sgt[slot];
@@ -922,6 +1074,13 @@ static bool bg_present_afbc_iommu(struct dma_buf *dmabuf,
 		mutex_unlock(&g_disp->lock);
 	}
 
+	if (old_sgt)
+		dma_buf_unmap_attachment_unlocked(old_att, old_sgt, DMA_TO_DEVICE);
+	if (old_att)
+		dma_buf_detach(old_buf, old_att);
+	if (old_buf)
+		dma_buf_put(old_buf);
+
 	src_w = min_t(u32, cfg->src_width ? cfg->src_width : BG_DISP_W, BG_DISP_W);
 	src_h = min_t(u32, cfg->src_height ? cfg->src_height : BG_DISP_H, BG_DISP_H);
 	src_pitch_px = cfg->src_pitch ? cfg->src_pitch : src_w;
@@ -929,16 +1088,27 @@ static bool bg_present_afbc_iommu(struct dma_buf *dmabuf,
 	if (src_pitch_bytes < src_w * 4U)
 		src_pitch_bytes = src_w * 4U;
 
+	*iova_out = iova;
+	*w_out = src_w;
+	*h_out = src_h;
+	*pitch_out = src_pitch_bytes;
+	return true;
+}
+
+static bool bg_present_afbc_iommu(struct dma_buf *dmabuf,
+				  const struct disp_input_config *cfg)
+{
+	dma_addr_t iova = 0;
+	u32 src_w, src_h, src_pitch_bytes;
+
+	if (!bg_prepare_afbc_iommu(dmabuf, cfg, &iova, &src_w, &src_h,
+				   &src_pitch_bytes))
+		return false;
+
 	bg_ovl_program_fbdc((u64)iova, cfg, src_w, src_h, src_pitch_bytes);
 	wmb();
+	g_disp->active_iova = iova;
 	g_disp->last_iova = iova;
-
-	if (old_sgt)
-		dma_buf_unmap_attachment_unlocked(old_att, old_sgt, DMA_TO_DEVICE);
-	if (old_att)
-		dma_buf_detach(old_buf, old_att);
-	if (old_buf)
-		dma_buf_put(old_buf);
 
 	g_disp->frame_count++;
 	if (g_disp->frame_count == 1 || g_disp->frame_count == 5 ||
@@ -1322,86 +1492,137 @@ static long bg_disp_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 					struct dma_fence *acq = sync_file_get_fence(ic->src_fence_fd);
 
 					if (acq) {
-						dma_fence_wait_timeout(acq, false,
-								       msecs_to_jiffies(200));
+						long wr = dma_fence_wait_timeout(acq, false,
+										 msecs_to_jiffies(200));
+						if (wr == 0)
+							pr_warn_ratelimited("acquire fence timeout layer=%u idx=%u\n",
+									    ic->layer_id, ic->next_buff_idx);
 						dma_fence_put(acq);
 					}
 				}
 			}
-			if (best >= 0) {
-				const struct disp_input_config *ic = &fc->input_cfg[best];
+
+			/* Extract dmabuf and fences for this frame atomically. */
+			{
 				struct dma_buf *dmabuf = NULL;
-				int slot_i;
+				struct dma_fence *pf = NULL, *rf = NULL;
+				struct dma_fence *old_pf = NULL, *old_rf = NULL;
+				const struct disp_input_config *ic = (best >= 0) ?
+					&fc->input_cfg[best] : NULL;
+				int best_slot = ic ? (ic->next_buff_idx % BG_DISP_MAX_SLOTS) : -1;
+				unsigned long flags;
+				bool queued_afbc = false;
 
 				mutex_lock(&g_disp->lock);
-				slot_i = ic->next_buff_idx % BG_DISP_MAX_SLOTS;
-				if (g_disp->slots[slot_i].used &&
-				    g_disp->slots[slot_i].idx == ic->next_buff_idx &&
-				    g_disp->slots[slot_i].dmabuf) {
-					dmabuf = g_disp->slots[slot_i].dmabuf;
-					get_dma_buf(dmabuf);
+				if (ic && g_disp->slots[best_slot].used &&
+				    g_disp->slots[best_slot].idx == ic->next_buff_idx) {
+					if (g_disp->slots[best_slot].dmabuf) {
+						dmabuf = g_disp->slots[best_slot].dmabuf;
+						get_dma_buf(dmabuf);
+					}
+					if (g_disp->slots[best_slot].fence && bg_screen_is_on()) {
+						rf = g_disp->slots[best_slot].fence;
+						g_disp->slots[best_slot].fence = NULL;
+					}
 				}
+				for (i = 0; i < BG_DISP_MAX_SLOTS; i++)
+					bg_release_slot_locked(&g_disp->slots[i]);
+				pf = g_disp->last_present_fence;
+				g_disp->last_present_fence = NULL;
 				mutex_unlock(&g_disp->lock);
 
-				if (dmabuf) {
+				if (!bg_screen_is_on()) {
+					if (pf) {
+						dma_fence_signal(pf);
+						dma_fence_put(pf);
+					}
+					if (rf) {
+						dma_fence_signal(rf);
+						dma_fence_put(rf);
+					}
+					if (dmabuf)
+						dma_buf_put(dmabuf);
+					kfree(fc);
+					return 0;
+				}
+
+				if (dmabuf && ic->compress) {
+					dma_addr_t iova = 0;
+					u32 sw = 0, sh = 0, sp = 0;
+
+					if (bg_prepare_afbc_iommu(dmabuf, ic, &iova,
+								  &sw, &sh, &sp)) {
+						spin_lock_irqsave(&g_disp->fence_lock, flags);
+						if (!g_disp->fbdc_active) {
+							/* First frame enables OVL0 AFBC so hw_vsync starts. */
+							bg_ovl_program_fbdc((u64)iova, ic, sw, sh, sp);
+							wmb();
+							g_disp->active_iova = iova;
+							g_disp->last_iova = iova;
+							if (pf) {
+								old_pf = g_disp->pending_present_fence;
+								g_disp->pending_present_fence = pf;
+							}
+							if (rf) {
+								old_rf = g_disp->active_release_fence;
+								g_disp->active_release_fence = rf;
+							}
+						} else {
+							/* Queue for atomic VBLANK commit inside hw_vsync. */
+							if (g_disp->pending_frame.valid) {
+								old_pf = g_disp->pending_frame.pf;
+								old_rf = g_disp->pending_frame.rf;
+							}
+							g_disp->pending_frame.valid = true;
+							g_disp->pending_frame.iova = iova;
+							g_disp->pending_frame.cfg = *ic;
+							g_disp->pending_frame.src_w = sw;
+							g_disp->pending_frame.src_h = sh;
+							g_disp->pending_frame.src_pitch_bytes = sp;
+							g_disp->pending_frame.pf = pf;
+							g_disp->pending_frame.rf = rf;
+						}
+						if (old_pf)
+							dma_fence_signal_locked(old_pf);
+						if (old_rf)
+							dma_fence_signal_locked(old_rf);
+						spin_unlock_irqrestore(&g_disp->fence_lock, flags);
+						if (old_pf)
+							dma_fence_put(old_pf);
+						if (old_rf)
+							dma_fence_put(old_rf);
+						queued_afbc = true;
+					} else {
+						pr_info_ratelimited("compressed AFBC frame fmt=%#x %ux%u size=%zu (IOMMU fallback skipped)\n",
+								    ic->src_fmt, ic->src_width, ic->src_height,
+								    dmabuf->size);
+					}
+				} else if (dmabuf) {
 					bg_blit_to_scanout(dmabuf, ic);
+				}
+
+				if (dmabuf)
 					dma_buf_put(dmabuf);
-				}
-			}
-		}
 
-		/* Arm present fence and active layer's release fence to signal at the
-		 * exact next hardware RDMA0 VSYNC (FRAME_START) so SurfaceFlinger's
-		 * VsyncReactor locks onto real 60.00Hz phase and Mali never overwrites
-		 * a live OVL0 scanout buffer.
-		 */
-		{
-			struct dma_fence *pf = NULL, *rf = NULL;
-			struct dma_fence *old_pf = NULL, *old_rf = NULL;
-			unsigned long flags;
-			int best_slot = (best >= 0) ?
-				(fc->input_cfg[best].next_buff_idx % BG_DISP_MAX_SLOTS) : -1;
-
-			mutex_lock(&g_disp->lock);
-			if (best_slot >= 0 && g_disp->slots[best_slot].used &&
-			    g_disp->slots[best_slot].idx == fc->input_cfg[best].next_buff_idx &&
-			    g_disp->slots[best_slot].fence && bg_screen_is_on()) {
-				rf = g_disp->slots[best_slot].fence;
-				g_disp->slots[best_slot].fence = NULL;
-			}
-			for (i = 0; i < BG_DISP_MAX_SLOTS; i++)
-				bg_release_slot_locked(&g_disp->slots[i]);
-			pf = g_disp->last_present_fence;
-			g_disp->last_present_fence = NULL;
-			mutex_unlock(&g_disp->lock);
-
-			if (bg_screen_is_on()) {
-				spin_lock_irqsave(&g_disp->fence_lock, flags);
-				if (pf) {
-					old_pf = g_disp->pending_present_fence;
-					g_disp->pending_present_fence = pf;
+				if (!queued_afbc) {
+					spin_lock_irqsave(&g_disp->fence_lock, flags);
+					if (pf) {
+						old_pf = g_disp->pending_present_fence;
+						g_disp->pending_present_fence = pf;
+						if (old_pf)
+							dma_fence_signal_locked(old_pf);
+					}
+					if (rf) {
+						old_rf = g_disp->pending_release_fence;
+						g_disp->pending_release_fence = rf;
+						if (old_rf)
+							dma_fence_signal_locked(old_rf);
+					}
+					spin_unlock_irqrestore(&g_disp->fence_lock, flags);
 					if (old_pf)
-						dma_fence_signal_locked(old_pf);
-				}
-				if (rf) {
-					old_rf = g_disp->pending_release_fence;
-					g_disp->pending_release_fence = rf;
+						dma_fence_put(old_pf);
 					if (old_rf)
-						dma_fence_signal_locked(old_rf);
-				}
-				spin_unlock_irqrestore(&g_disp->fence_lock, flags);
-				if (old_pf)
-					dma_fence_put(old_pf);
-				if (old_rf)
-					dma_fence_put(old_rf);
-			} else {
-				if (pf) {
-					dma_fence_signal(pf);
-					dma_fence_put(pf);
-				}
-				if (rf) {
-					dma_fence_signal(rf);
-					dma_fence_put(rf);
+						dma_fence_put(old_rf);
 				}
 			}
 		}
