@@ -97,14 +97,14 @@
 static struct platform_device *mt6785_spm_kick_pdev;
 static void __iomem *mt6785_spm_base;
 
-static bool rm6785_spm_deep_en;
+static bool rm6785_spm_deep_en = true;
 module_param(rm6785_spm_deep_en, bool, 0644);
 MODULE_PARM_DESC(rm6785_spm_deep_en, "Enable MTK_SIP_KERNEL_SPM_LEGACY_SLEEP on deep suspend");
 
-static bool rm6785_spm_use_wdt = true;
+static bool rm6785_spm_use_wdt;
 module_param(rm6785_spm_use_wdt, bool, 0644);
 
-static unsigned int rm6785_spm_wake_sec = 10;
+static unsigned int rm6785_spm_wake_sec;
 module_param(rm6785_spm_wake_sec, uint, 0644);
 MODULE_PARM_DESC(rm6785_spm_wake_sec, "SPM PCM timer wakeup in seconds (0 = disabled)");
 
@@ -128,7 +128,7 @@ static unsigned int rm6785_spm_wake_src_clear;
 module_param(rm6785_spm_wake_src_clear, uint, 0644);
 MODULE_PARM_DESC(rm6785_spm_wake_src_clear, "Temporarily clear bits from PW_WAKE_SRC during legacy sleep");
 
-static bool rm6785_spm_use_psci;
+static bool rm6785_spm_use_psci = true;
 module_param(rm6785_spm_use_psci, bool, 0644);
 MODULE_PARM_DESC(rm6785_spm_use_psci, "Use vendor MTK_SUSPEND_MODE via psci_cpu_suspend_enter() instead of LEGACY_SLEEP");
 
@@ -222,7 +222,7 @@ static int rm6785_spm_suspend_enter(suspend_state_t state)
 	rm6785_spm_last_timer_out = rsv6 ? rsv6 : timer_out;
 	rm6785_spm_sleep_cnt++;
 
-	pr_info("spm %s #%u done: flags=%#x/%#x wsrc=%#x->%#x timer=%u r12=%#x raw=%#x misc=%#x r13=%#x irq=%#x gic=%#x md32=%#x rsv6=%u (%u.%03us) tout=%u smc=%ld/%ld/%ld/%ld\n",
+	pr_info_ratelimited("spm %s #%u done: flags=%#x/%#x wsrc=%#x->%#x timer=%u r12=%#x raw=%#x misc=%#x r13=%#x irq=%#x gic=%#x md32=%#x rsv6=%u (%u.%03us) tout=%u smc=%ld/%ld/%ld/%ld\n",
 		rm6785_spm_use_psci ? "psci sleep" : "legacy sleep",
 		rm6785_spm_sleep_cnt, eff_flags, rm6785_spm_flags1,
 		orig_wsrc, eff_wsrc, timer_val, r12, wake_sta, wake_misc, r13,
