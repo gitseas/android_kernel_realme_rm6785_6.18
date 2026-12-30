@@ -116,12 +116,18 @@ int mtk_vcodec_init_dec_pm(struct mtk_vcodec_dev *mtkdev)
 		}
 	} else
 		mtk_v4l2_err("[VCODEC][ERROR] DTS went wrong...");
+	pm_runtime_set_suspended(pm->dev);
+	pm_runtime_enable(pm->dev);
 #endif
 	return ret;
 }
 
 void mtk_vcodec_release_dec_pm(struct mtk_vcodec_dev *dev)
 {
+#ifndef FPGA_PWRCLK_API_DISABLE
+	if (dev->pm.dev)
+		pm_runtime_disable(dev->pm.dev);
+#endif
 #ifdef DEC_DVFS
 	mutex_lock(&dev->dec_dvfs_mutex);
 	free_hist(&vdec_hists, 0);

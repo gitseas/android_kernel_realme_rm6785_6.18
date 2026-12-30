@@ -2775,6 +2775,10 @@ static int mtk_vcu_probe(struct platform_device *pdev)
 		rm6785_set_cam_iommu_dev_if_unset(dev);
 	}
 
+	/* Allow VDEC genpd to power off when vcodec-dec is idle. */
+	pm_runtime_set_suspended(dev);
+	pm_runtime_enable(dev);
+
 	dev_dbg(dev, "[VCU] initialization completed\n");
 	return 0;
 
@@ -2817,6 +2821,7 @@ static void mtk_vcu_remove(struct platform_device *pdev)
 {
 	struct mtk_vcu *vcu = platform_get_drvdata(pdev);
 
+	pm_runtime_disable(&pdev->dev);
 	vcu_free_d_ext_mem(vcu);
 	if (vcu->is_open == true) {
 		filp_close(vcu->file, NULL);
