@@ -85,6 +85,7 @@ struct oplus_mp2650 {
 	bool chg_full;
 	int full_cnt;
 	bool fast_chg;
+	bool suspended;
 };
 
 static enum power_supply_property mp2650_mirror_props[] = {
@@ -524,6 +525,9 @@ static void mp2650_work(struct work_struct *work)
 	int iin_ma, ichg_ma, chg_en;
 	int ret;
 
+	if (READ_ONCE(mp->suspended))
+		return;
+
 	mp2650_select_limits(mp, &iin_ma, &ichg_ma, &chg_en);
 
 	if (iin_ma != mp->last_iin_ma || ichg_ma != mp->last_ichg_ma ||
@@ -561,7 +565,8 @@ static void mp2650_work(struct work_struct *work)
 		}
 	}
 
-	schedule_delayed_work(&mp->work, msecs_to_jiffies(MP2650_POLL_MS));
+	if (!READ_ONCE(mp->suspended))
+		schedule_delayed_work(&mp->work, msecs_to_jiffies(MP2650_POLL_MS));
 }
 
 static ssize_t debug_info_show(struct device *dev,
@@ -614,7 +619,7 @@ static int mp2650_psy_notifier(struct notifier_block *nb,
 	struct oplus_mp2650 *mp = container_of(nb, struct oplus_mp2650, psy_nb);
 	struct power_supply *psy = data;
 
-	if (event != PSY_EVENT_PROP_CHANGED || !psy)
+	if (event != PSY_EVENT_PROP_CHANGED || !psy || READ_ONCE(mp->suspended))
 		return NOTIFY_DONE;
 	if (psy == mp->usb_psy || psy == mp->pd_psy ||
 	    (psy->desc && psy->desc->name &&
@@ -685,11 +690,33 @@ static const struct i2c_device_id oplus_mp2650_id[] = {
 };
 MODULE_DEVICE_TABLE(i2c, oplus_mp2650_id);
 
+static int oplus_mp2650_suspend(struct device *dev)
+{
+	struct oplus_mp2650 *mp = dev_get_drvdata(dev);
+
+	WRITE_ONCE(mp->suspended, true);
+	cancel_delayed_work_sync(&mp->work);
+	return 0;
+}
+
+static int oplus_mp2650_resume(struct device *dev)
+{
+	struct oplus_mp2650 *mp = dev_get_drvdata(dev);
+
+	WRITE_ONCE(mp->suspended, false);
+	schedule_delayed_work(&mp->work, msecs_to_jiffies(200));
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(oplus_mp2650_pm_ops,
+				oplus_mp2650_suspend, oplus_mp2650_resume);
+
 static struct i2c_driver oplus_mp2650_driver = {
 	.driver = {
 		.name = "oplus-mp2650",
 		.of_match_table = oplus_mp2650_of_match,
 		.dev_groups = mp2650_groups,
+		.pm = pm_sleep_ptr(&oplus_mp2650_pm_ops),
 	},
 	.probe = oplus_mp2650_probe,
 	.remove = oplus_mp2650_remove,
