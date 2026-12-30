@@ -347,10 +347,11 @@ static int mt6359_gauge_get_property(struct power_supply *psy,
 			val->intval = bq.volt_uv;
 			return 0;
 		case POWER_SUPPLY_PROP_CURRENT_NOW:
-			val->intval = bq.curr_ua;
+			/* Match RM6785 ROM overlay (config_currentInfoDivider=1, mA). */
+			val->intval = bq.curr_ua / 1000;
 			return 0;
 		case POWER_SUPPLY_PROP_CURRENT_AVG:
-			val->intval = bq.avg_curr_valid ? bq.avg_curr_ua : bq.curr_ua;
+			val->intval = (bq.avg_curr_valid ? bq.avg_curr_ua : bq.curr_ua) / 1000;
 			return 0;
 		case POWER_SUPPLY_PROP_CHARGE_COUNTER:
 			if (bq.rm_valid) {
