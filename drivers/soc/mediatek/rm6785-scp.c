@@ -479,6 +479,8 @@ static void rm6785_scp_ready_ipi(int id, void *data, unsigned int len)
 	if (!READ_ONCE(scp->ready)) {
 		WRITE_ONCE(scp->ready, true);
 		cancel_delayed_work(&scp->check_work);
+		/* Match vendor scp_helper.c:356: clear stale SCP2SPM wakeup. */
+		writel(0xff, scp->cfg + SCP_TO_SPM_REG);
 		blocking_notifier_call_chain(&rm6785_scp_notifier_list,
 					     RM6785_SCP_EVENT_READY, NULL);
 	}
@@ -1298,6 +1300,28 @@ static void rm6785_scp_shutdown(struct platform_device *pdev)
 	rm6785_scp_dump_regs(scp, "shutdown");
 }
 
+static int rm6785_scp_suspend_noirq(struct device *dev)
+{
+	struct rm6785_scp *scp = dev_get_drvdata(dev);
+	u32 to_spm, to_host;
+
+	if (!scp || !scp->cfg)
+		return 0;
+
+	to_spm = readl(scp->cfg + SCP_TO_SPM_REG);
+	to_host = readl(scp->cfg + SCP_A_TO_HOST_REG);
+	if (to_spm || to_host)
+		dev_info_ratelimited(dev,
+				     "suspend_noirq: SCP_TO_SPM=%#x TO_HOST=%#x\n",
+				     to_spm, to_host);
+	writel(0xff, scp->cfg + SCP_TO_SPM_REG);
+	return 0;
+}
+
+static const struct dev_pm_ops rm6785_scp_pm_ops = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(rm6785_scp_suspend_noirq, NULL)
+};
+
 static struct platform_driver rm6785_scp_driver = {
 	.probe = rm6785_scp_probe,
 	.remove = rm6785_scp_remove,
@@ -1305,6 +1329,7 @@ static struct platform_driver rm6785_scp_driver = {
 	.driver = {
 		.name = "rm6785-scp",
 		.of_match_table = rm6785_scp_of_match,
+		.pm = pm_sleep_ptr(&rm6785_scp_pm_ops),
 	},
 };
 static int rm6785_scp_reboot_nb(struct notifier_block *nb, unsigned long action,
