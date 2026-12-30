@@ -213,11 +213,15 @@ void *mtk_vcu_get_page(struct mtk_vcu_queue *vcu_queue,
 	void *mem_priv;
 	struct vcu_pa_pages *tmp;
 
-	mem_priv =
-		dma_alloc_coherent(vcu_queue->cmdq_dev, PAGE_SIZE, &temp_pa, GFP_KERNEL);
-	tmp = kmalloc(sizeof(struct vcu_pa_pages), GFP_KERNEL);
-	if (!tmp)
+	mem_priv = dma_alloc_coherent(vcu_queue->cmdq_dev, PAGE_SIZE, &temp_pa,
+				      GFP_KERNEL);
+	if (!mem_priv)
 		return ERR_PTR(-ENOMEM);
+	tmp = kmalloc(sizeof(struct vcu_pa_pages), GFP_KERNEL);
+	if (!tmp) {
+		dma_free_coherent(vcu_queue->cmdq_dev, PAGE_SIZE, mem_priv, temp_pa);
+		return ERR_PTR(-ENOMEM);
+	}
 
 	mutex_lock(&vcu_queue->mmap_lock);
 	tmp->pa = temp_pa;
@@ -294,9 +298,12 @@ int mtk_vcu_free_page(struct mtk_vcu_queue *vcu_queue,
 	mutex_lock(&vcu_queue->mmap_lock);
 	list_for_each_safe(p, q, &vcu_queue->pa_pages.list) {
 		tmp = list_entry(p, struct vcu_pa_pages, list);
-		if (tmp->pa == mem_buff_data->pa &&
-			CODEC_MSK(tmp->kva) == mem_buff_data->va &&
-			atomic_read(&tmp->ref_cnt) == 1) {
+		/* 32-bit vpud truncates PA > 4 GiB in eVideoMemFree(). */
+		if ((tmp->pa == mem_buff_data->pa ||
+		     (mem_buff_data->pa <= 0xffffffffULL &&
+		      (u32)tmp->pa == (u32)mem_buff_data->pa)) &&
+		    CODEC_MSK(tmp->kva) == mem_buff_data->va &&
+		    atomic_read(&tmp->ref_cnt) == 1) {
 			ret = 0;
 			dma_free_coherent(vcu_queue->cmdq_dev, PAGE_SIZE, (void *)(unsigned long)tmp->kva, (dma_addr_t)tmp->pa);
 			atomic_dec(&tmp->ref_cnt);

@@ -1555,6 +1555,22 @@ static void v4l_fill_fmtdesc(struct v4l2_fmtdesc *fmt)
 		case V4L2_PIX_FMT_PISP_COMP2_GBRG: descr = "PiSP 8b GBGB/RGRG mode2 compr"; break;
 		case V4L2_PIX_FMT_PISP_COMP2_BGGR: descr = "PiSP 8b BGBG/GRGR mode2 compr"; break;
 		case V4L2_PIX_FMT_PISP_COMP2_MONO: descr = "PiSP 8b monochrome mode2 compr"; break;
+		case v4l2_fourcc('W', 'V', 'C', '1'): descr = "VC-1"; break;
+		case v4l2_fourcc('H', '2', '6', '5'): descr = "H.265"; break;
+		case v4l2_fourcc('H', 'E', 'I', 'F'): descr = "HEIF"; break;
+		case v4l2_fourcc('M', '2', '1', 'S'): descr = "MTK Block NV12 (M21S)"; break;
+		case v4l2_fourcc('M', '2', 'C', 'S'): descr = "MTK Block NV12C (M2CS)"; break;
+		case v4l2_fourcc('M', 'A', 'C', 'S'): descr = "MTK AFBC (MACS)"; break;
+		case v4l2_fourcc('M', 'T', 'S', 'R'): descr = "MTK 10b Raster (MTSR)"; break;
+		case v4l2_fourcc('M', 'T', 'S', 'T'): descr = "MTK 10b Tile (MTST)"; break;
+		case v4l2_fourcc('M', 'C', 'S', 'R'): descr = "MTK 10b Compr Raster (MCSR)"; break;
+		case v4l2_fourcc('M', 'C', 'S', 'T'): descr = "MTK 10b Compr Tile (MCST)"; break;
+		case v4l2_fourcc('M', 'J', 'S', 'R'): descr = "MTK 10b Jump Raster (MJSR)"; break;
+		case v4l2_fourcc('M', 'J', 'S', 'T'): descr = "MTK 10b Jump Tile (MJST)"; break;
+		case v4l2_fourcc('J', 'C', 'S', 'R'): descr = "MTK 10b Jump Compr R (JCSR)"; break;
+		case v4l2_fourcc('J', 'C', 'S', 'T'): descr = "MTK 10b Jump Compr T (JCST)"; break;
+		case v4l2_fourcc('M', 'T', 'C', 'R'): descr = "MTK Compr Raster (MTCR)"; break;
+		case v4l2_fourcc('M', 'T', 'C', 'T'): descr = "MTK Compr Tile (MTCT)"; break;
 		default:
 			if (fmt->description[0])
 				return;
