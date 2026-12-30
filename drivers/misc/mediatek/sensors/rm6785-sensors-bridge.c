@@ -1357,9 +1357,9 @@ static ssize_t store_multi_flush(const char *buf, size_t count)
 	return count;
 }
 
-#define DEF_SINGLE_ATTRS(pfx, st) \
+#define DEF_SINGLE_ATTRS(pfx, st, div_val) \
 static ssize_t pfx##active_show(struct device *d, struct device_attribute *a, char *b) \
-	{ return sysfs_emit(b, "1000\n"); } \
+	{ return sysfs_emit(b, "%d\n", div_val); } \
 static ssize_t pfx##active_store(struct device *d, struct device_attribute *a, const char *b, size_t c) \
 	{ return store_single_active(st, b, c); } \
 static ssize_t pfx##batch_show(struct device *d, struct device_attribute *a, char *b) \
@@ -1406,11 +1406,11 @@ static DEVICE_ATTR_RW(gyroflush);
 static DEVICE_ATTR_RO(gyrodevnum);
 static DEVICE_ATTR_RW(gyrocali);
 
-DEF_SINGLE_ATTRS(acc, ST_ACCEL)
-DEF_SINGLE_ATTRS(mag, ST_MAG)
-DEF_SINGLE_ATTRS(als, ST_LIGHT)
-DEF_SINGLE_ATTRS(ps, ST_PROXIMITY)
-DEF_SINGLE_ATTRS(baro, ST_PRESSURE)
+DEF_SINGLE_ATTRS(acc, ST_ACCEL, 1000)
+DEF_SINGLE_ATTRS(mag, ST_MAG, 100)		/* vendor maghub.h CONVERT_M_DIV=100 */
+DEF_SINGLE_ATTRS(als, ST_LIGHT, 1000)
+DEF_SINGLE_ATTRS(ps, ST_PROXIMITY, 1000)
+DEF_SINGLE_ATTRS(baro, ST_PRESSURE, 100)	/* vendor barohub.c vender_div=100 */
 
 static ssize_t accenablenodata_show(struct device *d, struct device_attribute *a, char *b)
 	{ return sysfs_emit(b, "0\n"); }
@@ -1448,11 +1448,11 @@ static DEVICE_ATTR_RO(maglibinfo);
 
 /* Multi-sensor channels: fusion, situ, step_c */
 /* Match vendor vender_div: ori=100, grv/gmrv/rv=1000000, la/grav/unacc=1000,
- * ungyro=7505747 (DEGREE_TO_RAD, matching gyroactive), unmag=1000 (matching
- * magactive), pdr=1000.
+ * ungyro=7505747 (DEGREE_TO_RAD, matching gyroactive), unmag=100 (matching
+ * magactive/uncali_maghub.c), pdr=1000.
  */
 static ssize_t fusionactive_show(struct device *d, struct device_attribute *a, char *b)
-	{ return sysfs_emit(b, "100,1000000,1000000,1000000,1000,1000,1000,7505747,1000,1000\n"); }
+	{ return sysfs_emit(b, "100,1000000,1000000,1000000,1000,1000,1000,7505747,100,1000\n"); }
 static ssize_t fusionactive_store(struct device *d, struct device_attribute *a, const char *b, size_t c)
 	{ return store_multi_active("%d,%d", b, c); }
 static ssize_t fusionbatch_show(struct device *d, struct device_attribute *a, char *b)
