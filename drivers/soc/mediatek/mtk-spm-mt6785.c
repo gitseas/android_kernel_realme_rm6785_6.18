@@ -45,15 +45,161 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/suspend.h>
 
-#define MTK_SIP_KERNEL_SPM_ARGS			0xc200022a	/* 0x8200022A | AARCH_BIT */
+#define MTK_SIP_KERNEL_SPM_SUSPEND_ARGS		0xc2000220	/* 0x82000220 | AARCH_BIT */
 #define MTK_SIP_KERNEL_SPM_FIRMWARE_STATUS	0xc2000221	/* 0x82000221 | AARCH_BIT */
+#define MTK_SIP_KERNEL_SPM_LEGACY_SLEEP		0xc2000225	/* 0x82000225 | AARCH_BIT */
+#define MTK_SIP_KERNEL_SPM_ARGS			0xc200022a	/* 0x8200022A | AARCH_BIT */
+#define MTK_SIP_KERNEL_SPM_GET_PWR_CTRL_ARGS	0xc200022b	/* 0x8200022B | AARCH_BIT */
 
 #define SPM_ARGS_SPMFW_IDX_KICK			0
+#define SPM_ARGS_SUSPEND			2
+#define SPM_ARGS_SUSPEND_FINISH			3
+#define SPM_ARGS_PCM_WDT			8
+
+#define SPM_PWR_CTRL_SUSPEND			17
+#define PW_WAKE_SRC				12
+
 #define SPMFW_IDX_DEFAULT			0
 #define DRAM_STEPS_FREQ_DEFAULT			4266		/* mt6785/mtk_spm.c:31-36 */
 
+/* mt6785/sleep_def.h */
+#define SPM_FLAG_DISABLE_CPU_PDN		BIT(0)
+#define SPM_FLAG_DISABLE_INFRA_PDN		BIT(1)
+#define SPM_FLAG_DISABLE_VCORE_DVS		BIT(3)
+#define SPM_FLAG_DISABLE_VCORE_DFS		BIT(4)
+#define SPM_FLAG_DISABLE_SSPM_SRAM_SLEEP	BIT(17)
+
+#define SPM_FLAG1_ENABLE_BIG_BUCK_OFF		BIT(7)
+#define SPM_FLAG1_ENABLE_BIG_BUCK_ON		BIT(8)
+#define SPM_FLAG1_FORCE_CPU_BUCK_OFF		BIT(9)
+#define SPM_FLAG1_DISABLE_VS1_VOTER		BIT(22)
+#define SPM_FLAG1_DISABLE_VS2_VOTER		BIT(23)
+
+/* mt6785/mtk_spm_reg.h */
+#define MT6785_SPM_BASE_PHYS			0x10006000
+#define SPM_PCM_REG13_DATA			0x0110
+#define SPM_PCM_TIMER_OUT			0x0128
+#define SPM_WAKEUP_STA				0x0140
+
+#define PCM_32K_TICKS_PER_SEC			32768
+
 static struct platform_device *mt6785_spm_kick_pdev;
+static void __iomem *mt6785_spm_base;
+
+static bool rm6785_spm_deep_en;
+module_param(rm6785_spm_deep_en, bool, 0644);
+MODULE_PARM_DESC(rm6785_spm_deep_en, "Enable MTK_SIP_KERNEL_SPM_LEGACY_SLEEP on deep suspend");
+
+static bool rm6785_spm_use_wdt = true;
+module_param(rm6785_spm_use_wdt, bool, 0644);
+
+static unsigned int rm6785_spm_wake_sec = 10;
+module_param(rm6785_spm_wake_sec, uint, 0644);
+MODULE_PARM_DESC(rm6785_spm_wake_sec, "SPM PCM timer wakeup in seconds (0 = disabled)");
+
+static unsigned int rm6785_spm_flags =
+	SPM_FLAG_DISABLE_CPU_PDN |
+	SPM_FLAG_DISABLE_INFRA_PDN |
+	SPM_FLAG_DISABLE_VCORE_DVS |
+	SPM_FLAG_DISABLE_VCORE_DFS |
+	SPM_FLAG_DISABLE_SSPM_SRAM_SLEEP;
+module_param(rm6785_spm_flags, uint, 0644);
+
+static unsigned int rm6785_spm_flags1 =
+	SPM_FLAG1_ENABLE_BIG_BUCK_OFF |
+	SPM_FLAG1_ENABLE_BIG_BUCK_ON |
+	SPM_FLAG1_FORCE_CPU_BUCK_OFF |
+	SPM_FLAG1_DISABLE_VS1_VOTER |
+	SPM_FLAG1_DISABLE_VS2_VOTER;
+module_param(rm6785_spm_flags1, uint, 0644);
+
+static u32 rm6785_spm_sleep_cnt;
+static u32 rm6785_spm_last_wake_sta;
+static u32 rm6785_spm_last_timer_out;
+static long rm6785_spm_last_fw_status = -1;
+static unsigned long rm6785_spm_last_wake_src;
+
+static int rm6785_spm_suspend_valid(suspend_state_t state)
+{
+	return state == PM_SUSPEND_MEM;
+}
+
+static int rm6785_spm_suspend_enter(suspend_state_t state)
+{
+	struct arm_smccc_res res;
+	u32 timer_val = rm6785_spm_wake_sec * PCM_32K_TICKS_PER_SEC;
+	u32 wake_sta = 0, timer_out = 0;
+
+	if (state != PM_SUSPEND_MEM)
+		return -EINVAL;
+	if (!rm6785_spm_deep_en)
+		return -EOPNOTSUPP;
+
+	if (rm6785_spm_use_wdt)
+		arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_PCM_WDT,
+			      1, 30, 0, 0, 0, 0, &res);
+
+	arm_smccc_smc(MTK_SIP_KERNEL_SPM_SUSPEND_ARGS,
+		      rm6785_spm_flags, rm6785_spm_flags1,
+		      timer_val, 0, 0, 0, 0, &res);
+	arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_SUSPEND,
+		      0, 0, 0, 0, 0, 0, &res);
+	arm_smccc_smc(MTK_SIP_KERNEL_SPM_LEGACY_SLEEP,
+		      0, 0, 0, 0, 0, 0, 0, &res);
+	arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_SUSPEND_FINISH,
+		      0, 0, 0, 0, 0, 0, &res);
+
+	if (rm6785_spm_use_wdt)
+		arm_smccc_smc(MTK_SIP_KERNEL_SPM_ARGS, SPM_ARGS_PCM_WDT,
+			      0, 0, 0, 0, 0, 0, &res);
+
+	if (mt6785_spm_base) {
+		wake_sta = readl(mt6785_spm_base + SPM_WAKEUP_STA);
+		timer_out = readl(mt6785_spm_base + SPM_PCM_TIMER_OUT);
+	}
+	rm6785_spm_last_wake_sta = wake_sta;
+	rm6785_spm_last_timer_out = timer_out;
+	rm6785_spm_sleep_cnt++;
+
+	pr_info("spm legacy sleep #%u done: flags=%#x timer=%u woke_sta=%#x timer_out=%u (%u.%03us)\n",
+		rm6785_spm_sleep_cnt, rm6785_spm_flags, timer_val, wake_sta, timer_out,
+		timer_out / PCM_32K_TICKS_PER_SEC,
+		((timer_out % PCM_32K_TICKS_PER_SEC) * 1000) / PCM_32K_TICKS_PER_SEC);
+	return 0;
+}
+
+static const struct platform_suspend_ops rm6785_spm_suspend_ops = {
+	.valid = rm6785_spm_suspend_valid,
+	.enter = rm6785_spm_suspend_enter,
+};
+
+static ssize_t spm_info_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	struct arm_smccc_res status, wsrc;
+	u32 reg13 = 0, wake_sta = 0, timer_out = 0;
+
+	arm_smccc_smc(MTK_SIP_KERNEL_SPM_FIRMWARE_STATUS, 0, 0, 0, 0, 0, 0, 0, &status);
+	arm_smccc_smc(MTK_SIP_KERNEL_SPM_GET_PWR_CTRL_ARGS,
+		      SPM_PWR_CTRL_SUSPEND, PW_WAKE_SRC, 0, 0, 0, 0, 0, &wsrc);
+	if (mt6785_spm_base) {
+		reg13 = readl(mt6785_spm_base + SPM_PCM_REG13_DATA);
+		timer_out = readl(mt6785_spm_base + SPM_PCM_TIMER_OUT);
+		wake_sta = readl(mt6785_spm_base + SPM_WAKEUP_STA);
+	}
+	return sysfs_emit(buf,
+			  "fw_status=%ld kick_fw_status=%ld wake_src=%#lx init_wake_src=%#lx "
+			  "reg13=%#x wake_sta=%#x timer_out=%u "
+			  "sleep_cnt=%u last_wake_sta=%#x last_timer_out=%u\n",
+			  (long)status.a0, rm6785_spm_last_fw_status,
+			  wsrc.a0, rm6785_spm_last_wake_src,
+			  reg13, wake_sta, timer_out,
+			  rm6785_spm_sleep_cnt, rm6785_spm_last_wake_sta,
+			  rm6785_spm_last_timer_out);
+}
+static DEVICE_ATTR_RO(spm_info);
 
 /*
  * The kick runs from a late_initcall, not from probe, because that is when the vendor runs it:
@@ -94,10 +240,21 @@ static void mt6785_spm_kick_run(struct platform_device *pdev)
 			 (long)kick.a3);
 
 	arm_smccc_smc(MTK_SIP_KERNEL_SPM_FIRMWARE_STATUS, 0, 0, 0, 0, 0, 0, 0, &status);
+	rm6785_spm_last_fw_status = (long)status.a0;
 	dev_info(&pdev->dev, "spm firmware after the kick: %ld (%s)\n", (long)status.a0,
 		 status.a0 == 2 ? "loaded and kicked" :
 		 status.a0 == 1 ? "still only loaded" :
 		 status.a0 == 0 ? "NOT loaded" : "not init / refused");
+
+	arm_smccc_smc(MTK_SIP_KERNEL_SPM_GET_PWR_CTRL_ARGS,
+		      SPM_PWR_CTRL_SUSPEND, PW_WAKE_SRC, 0, 0, 0, 0, 0, &kick);
+	rm6785_spm_last_wake_src = kick.a0;
+	dev_info(&pdev->dev, "spm suspend wake_src: %#lx\n", kick.a0);
+
+	if (of_machine_is_compatible("realme,rm6785")) {
+		suspend_set_ops(&rm6785_spm_suspend_ops);
+		dev_info(&pdev->dev, "spm: installed gated legacy-sleep suspend_ops (replacing raw PSCI deep)\n");
+	}
 }
 
 static int __init mt6785_spm_kick_late_init(void)
@@ -111,6 +268,9 @@ late_initcall(mt6785_spm_kick_late_init);
 static int mt6785_spm_kick_probe(struct platform_device *pdev)
 {
 	mt6785_spm_kick_pdev = pdev;
+	mt6785_spm_base = devm_ioremap(&pdev->dev, MT6785_SPM_BASE_PHYS, 0x1000);
+	if (device_create_file(&pdev->dev, &dev_attr_spm_info))
+		dev_warn(&pdev->dev, "failed to create spm_info sysfs attr\n");
 	dev_info(&pdev->dev, "spm kick: bound, the SMC sequence runs at late_initcall (as on stock)\n");
 	return 0;
 }
