@@ -134,7 +134,7 @@ static int bq_sample_locked(struct oplus_bq_ro *bq, struct oplus_bq27541_data *o
 	}
 
 	if (!bq_read_word(bq->client, bq->regs.fcc, &raw_fcc) &&
-	    raw_fcc >= 1000 && raw_fcc <= 8000) {
+	    raw_fcc >= 200 && raw_fcc <= 8000) {
 		int scale = (bq->dev_type == DEV_TYPE_BQ28Z610) ? 2 : 1;
 
 		out->fcc_uah = (int)raw_fcc * 1000 * scale;
