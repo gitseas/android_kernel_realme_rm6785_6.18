@@ -1272,15 +1272,59 @@ static void mtk_drm_shutdown(struct platform_device *pdev)
 	drm_atomic_helper_shutdown(private->drm);
 }
 
+extern bool rm6785_panel_is_blanked(void);
+
+static DEFINE_MUTEX(g_rm6785_drm_pm_lock);
+static struct drm_device *g_rm6785_drm_dev;
+static bool g_rm6785_drm_suspended;
+
+bool rm6785_drm_is_suspended(void);
+bool rm6785_drm_is_suspended(void)
+{
+	return READ_ONCE(g_rm6785_drm_suspended);
+}
+EXPORT_SYMBOL_GPL(rm6785_drm_is_suspended);
+
+int rm6785_drm_resume_if_deferred(void);
+int rm6785_drm_resume_if_deferred(void)
+{
+	int ret = 0;
+
+	if (!READ_ONCE(g_rm6785_drm_suspended))
+		return 0;
+
+	mutex_lock(&g_rm6785_drm_pm_lock);
+	if (g_rm6785_drm_dev && g_rm6785_drm_suspended) {
+		ret = drm_mode_config_helper_resume(g_rm6785_drm_dev);
+		if (ret)
+			dev_err(g_rm6785_drm_dev->dev,
+				"Failed deferred resume: %d\n", ret);
+		else
+			WRITE_ONCE(g_rm6785_drm_suspended, false);
+	}
+	mutex_unlock(&g_rm6785_drm_pm_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(rm6785_drm_resume_if_deferred);
+
 static int mtk_drm_sys_prepare(struct device *dev)
 {
 	struct mtk_drm_private *private = dev_get_drvdata(dev);
 	struct drm_device *drm = private->drm;
+	int ret = 0;
 
-	if (private->drm_master)
-		return drm_mode_config_helper_suspend(drm);
-	else
+	if (!private->drm_master)
 		return 0;
+
+	mutex_lock(&g_rm6785_drm_pm_lock);
+	g_rm6785_drm_dev = drm;
+	if (!g_rm6785_drm_suspended) {
+		ret = drm_mode_config_helper_suspend(drm);
+		if (!ret)
+			WRITE_ONCE(g_rm6785_drm_suspended, true);
+	}
+	mutex_unlock(&g_rm6785_drm_pm_lock);
+	return ret;
 }
 
 static void mtk_drm_sys_complete(struct device *dev)
@@ -1289,10 +1333,18 @@ static void mtk_drm_sys_complete(struct device *dev)
 	struct drm_device *drm = private->drm;
 	int ret = 0;
 
-	if (private->drm_master)
+	if (!private->drm_master)
+		return;
+
+	mutex_lock(&g_rm6785_drm_pm_lock);
+	if (g_rm6785_drm_suspended && !rm6785_panel_is_blanked()) {
 		ret = drm_mode_config_helper_resume(drm);
-	if (ret)
-		dev_err(dev, "Failed to resume\n");
+		if (ret)
+			dev_err(dev, "Failed to resume\n");
+		else
+			WRITE_ONCE(g_rm6785_drm_suspended, false);
+	}
+	mutex_unlock(&g_rm6785_drm_pm_lock);
 }
 
 static const struct dev_pm_ops mtk_drm_pm_ops = {

@@ -97,7 +97,22 @@ struct nvt_ts_spi_data {
 	u16 nvt_pid;
 	bool registered;
 	bool irq_disabled;
+	bool fw_resume_pending;
 };
+
+extern bool rm6785_panel_is_blanked(void);
+static struct nvt_ts_spi_data *g_nvt_ts;
+
+void rm6785_nvt_ts_kick_resume(void);
+void rm6785_nvt_ts_kick_resume(void)
+{
+	struct nvt_ts_spi_data *data = READ_ONCE(g_nvt_ts);
+
+	if (data && data->registered && xchg(&data->fw_resume_pending, false))
+		mod_delayed_work(system_wq, &data->resume_work,
+				 msecs_to_jiffies(20));
+}
+EXPORT_SYMBOL_GPL(rm6785_nvt_ts_kick_resume);
 
 /* Match vendor 4.19 spi_read_write() + CTP_SPI_READ(). */
 static int nvt_spi_read(struct spi_device *spi, u8 *buf, size_t len)
@@ -777,6 +792,7 @@ static int nvt_ts_spi_probe(struct spi_device *spi)
 	INIT_DELAYED_WORK(&data->init_work, nvt_ts_spi_init_work);
 	INIT_DELAYED_WORK(&data->resume_work, nvt_ts_spi_resume_work);
 	dev_set_drvdata(dev, data);
+	WRITE_ONCE(g_nvt_ts, data);
 
 	dev_info(dev, "NT36672C SPI touch probed (irq=%d, fw=%s, hz=%u)\n",
 		 data->irq, data->fw_name, spi->max_speed_hz);
@@ -793,6 +809,8 @@ static void nvt_ts_spi_resume_work(struct work_struct *work)
 
 	if (!data->registered)
 		return;
+
+	WRITE_ONCE(data->fw_resume_pending, false);
 
 	for (i = 0; i < data->max_touches; i++) {
 		input_mt_slot(data->input, i);
@@ -820,6 +838,8 @@ static void nvt_ts_spi_remove(struct spi_device *spi)
 {
 	struct nvt_ts_spi_data *data = dev_get_drvdata(&spi->dev);
 
+	if (READ_ONCE(g_nvt_ts) == data)
+		WRITE_ONCE(g_nvt_ts, NULL);
 	cancel_delayed_work_sync(&data->init_work);
 	cancel_delayed_work_sync(&data->resume_work);
 	if (data->registered && !data->irq_disabled) {
@@ -845,8 +865,13 @@ static int nvt_ts_spi_resume(struct device *dev)
 {
 	struct nvt_ts_spi_data *data = dev_get_drvdata(dev);
 
-	if (data->registered)
+	if (data->registered) {
+		if (rm6785_panel_is_blanked()) {
+			WRITE_ONCE(data->fw_resume_pending, true);
+			return 0;
+		}
 		schedule_delayed_work(&data->resume_work, msecs_to_jiffies(150));
+	}
 	return 0;
 }
 
