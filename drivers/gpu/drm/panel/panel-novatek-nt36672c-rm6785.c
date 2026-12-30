@@ -41,23 +41,12 @@ struct nt36672c_rm6785 {
 
 static struct nt36672c_rm6785 *g_rm6785_panel;
 extern void begonia_disp_set_screen(bool on);
-extern bool rm6785_drm_is_suspended(void);
-extern int rm6785_drm_resume_if_deferred(void);
-
-bool rm6785_panel_is_blanked(void);
-bool rm6785_panel_is_blanked(void)
-{
-	return g_rm6785_panel ? READ_ONCE(g_rm6785_panel->disp_blanked) : false;
-}
-EXPORT_SYMBOL_GPL(rm6785_panel_is_blanked);
 
 int rm6785_panel_set_bl_blank(bool blank);
 int rm6785_panel_set_bl_blank(bool blank)
 {
 	if (!g_rm6785_panel || !g_rm6785_panel->panel.backlight)
 		return -ENODEV;
-	if (!blank)
-		rm6785_drm_resume_if_deferred();
 	return backlight_device_set_brightness(g_rm6785_panel->panel.backlight,
 					     blank ? 0 : 768);
 }
@@ -375,24 +364,19 @@ static int nt36672c_rm6785_bl_update(struct backlight_device *bl)
 		return nt36672c_write_brightness(dsi, level);
 	}
 
-	if (level == 0) {
+	if (backlight_is_blank(bl) || level == 0) {
 		if (!ctx->disp_blanked) {
-			WRITE_ONCE(ctx->disp_blanked, true);
+			ctx->disp_blanked = true;
 			begonia_disp_set_screen(false);
 		}
-		if (rm6785_drm_is_suspended())
-			return 0;
 		ret = nt36672c_write_bctrl(dsi);
 		if (ret < 0)
 			return ret;
 		return nt36672c_write_brightness(dsi, 0);
 	}
 
-	if (backlight_is_blank(bl) || rm6785_drm_is_suspended())
-		return 0;
-
 	if (ctx->disp_blanked) {
-		WRITE_ONCE(ctx->disp_blanked, false);
+		ctx->disp_blanked = false;
 		begonia_disp_set_screen(true);
 	}
 	level = clamp_t(u16, level, NT36672C_MIN_BRIGHTNESS,
@@ -412,18 +396,9 @@ static int nt36672c_rm6785_led_set(struct led_classdev *cdev,
 						   lcd_led);
 	u16 level = clamp_t(u16, (u16)val, 0, NT36672C_MAX_BRIGHTNESS);
 
-	if (level > 0)
-		rm6785_drm_resume_if_deferred();
-	else if (!ctx->disp_blanked) {
-		WRITE_ONCE(ctx->disp_blanked, true);
-		begonia_disp_set_screen(false);
-	}
-
 	if (ctx->panel.backlight)
 		return backlight_device_set_brightness(ctx->panel.backlight,
 						       level);
-	if (rm6785_drm_is_suspended())
-		return 0;
 	return nt36672c_write_brightness(ctx->dsi, level);
 }
 
