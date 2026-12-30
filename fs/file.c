@@ -960,6 +960,79 @@ struct file *file_close_fd(unsigned int fd)
 }
 EXPORT_SYMBOL_GPL(file_close_fd);
 
+#ifdef CONFIG_RM6785_VCODEC
+static struct files_struct *rm6785_get_task_files(struct task_struct *task)
+{
+	struct files_struct *files;
+
+	task_lock(task);
+	files = task->files;
+	if (files)
+		atomic_inc(&files->count);
+	task_unlock(task);
+	return files;
+}
+
+int rm6785_task_install_fd(struct task_struct *task, struct file *file,
+			   unsigned int flags, unsigned long nofile)
+{
+	struct files_struct *files = rm6785_get_task_files(task);
+	struct fdtable *fdt;
+	unsigned int fd;
+	int err;
+
+	if (!files)
+		return -EMFILE;
+
+	spin_lock(&files->file_lock);
+repeat:
+	fdt = files_fdtable(files);
+	fd = files->next_fd;
+	if (fd < fdt->max_fds)
+		fd = find_next_fd(fdt, fd);
+	if (fd >= nofile) {
+		err = -EMFILE;
+		goto out_unlock;
+	}
+	if (fd >= fdt->max_fds) {
+		err = expand_files(files, fd);
+		if (err < 0)
+			goto out_unlock;
+		goto repeat;
+	}
+	files->next_fd = fd + 1;
+	__set_open_fd(fd, fdt, flags & O_CLOEXEC);
+	get_file(file);
+	if (is_dma_buf_file(file))
+		dma_buf_account_task(file->private_data, files->dmabuf_info);
+	rcu_assign_pointer(fdt->fd[fd], file);
+	err = fd;
+out_unlock:
+	spin_unlock(&files->file_lock);
+	put_files_struct(files);
+	return err;
+}
+EXPORT_SYMBOL_GPL(rm6785_task_install_fd);
+
+int rm6785_task_close_fd(struct task_struct *task, unsigned int fd)
+{
+	struct files_struct *files = rm6785_get_task_files(task);
+	struct file *file;
+
+	if (!files)
+		return -EBADF;
+
+	spin_lock(&files->file_lock);
+	file = file_close_fd_locked(files, fd);
+	spin_unlock(&files->file_lock);
+	put_files_struct(files);
+	if (!file)
+		return -EBADF;
+	return filp_close(file, files);
+}
+EXPORT_SYMBOL_GPL(rm6785_task_close_fd);
+#endif
+
 void do_close_on_exec(struct files_struct *files)
 {
 	unsigned i;

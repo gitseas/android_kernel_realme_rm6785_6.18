@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0
+config RM6785_VCODEC
+	bool "MediaTek MT6785 V4L2 video codec driver (vendor ABI)"
+	depends on RM6785_VCU && VIDEO_DEV
+	select VIDEOBUF2_DMA_CONTIG
+	select V4L2_MEM2MEM_DEV
+	default y
+	help
+	  Ports the MT6785 MediaTek V4L2 decoder/encoder drivers registering
+	  mtk-vcodec-dec and mtk-vcodec-enc for Codec2 (c2.mtk.*).
