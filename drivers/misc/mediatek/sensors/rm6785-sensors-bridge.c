@@ -614,28 +614,77 @@ static int chre_send_config_cmd(struct rm6785_sensors *s,
 	return ret;
 }
 
+static u8 sensor_hw_type(u8 st)
+{
+	switch (st) {
+	case ST_ACCEL_UNCALI:	return ST_ACCEL;
+	case ST_GYRO_UNCALI:	return ST_GYRO;
+	case ST_MAG_UNCALI:	return ST_MAG;
+	default:		return st;
+	}
+}
+
+static u8 sensor_alt_type(u8 hw_st)
+{
+	switch (hw_st) {
+	case ST_ACCEL:		return ST_ACCEL_UNCALI;
+	case ST_GYRO:		return ST_GYRO_UNCALI;
+	case ST_MAG:		return ST_MAG_UNCALI;
+	default:		return 0;
+	}
+}
+
+static void sh_build_hw_cmd(struct rm6785_sensors *s, u8 hw_st,
+			    struct sh_config_cmd *cmd)
+{
+	u8 alt = sensor_alt_type(hw_st);
+	bool hw_en = s->state[hw_st].enabled;
+	bool alt_en = alt && s->state[alt].enabled;
+
+	cmd->evt_type = EVT_SENSOR_CFG;
+	cmd->sensor_type = hw_st;
+	if (hw_en && alt_en) {
+		cmd->cmd = CONFIG_CMD_ENABLE;
+		cmd->rate = max(s->state[hw_st].rate, s->state[alt].rate);
+		cmd->latency = min(s->state[hw_st].latency, s->state[alt].latency);
+	} else if (hw_en) {
+		cmd->cmd = CONFIG_CMD_ENABLE;
+		cmd->rate = s->state[hw_st].rate;
+		cmd->latency = s->state[hw_st].latency;
+	} else if (alt_en) {
+		cmd->cmd = CONFIG_CMD_ENABLE;
+		cmd->rate = s->state[alt].rate;
+		cmd->latency = s->state[alt].latency;
+	} else {
+		cmd->cmd = CONFIG_CMD_DISABLE;
+		cmd->rate = s->state[hw_st].rate;
+		cmd->latency = s->state[hw_st].latency;
+	}
+}
+
 static int sh_set_enable(struct rm6785_sensors *s, u8 st, bool en)
 {
 	struct sh_config_cmd cmd = { };
+	u8 hw_st;
 	int ret;
 
 	if (st == 0 || st >= ST_MAX_NUM)
 		return -EINVAL;
 
+	hw_st = sensor_hw_type(st);
 	mutex_lock(&s->cmd_lock);
 	s->state[st].enabled = en;
 	if (!s->state[st].rate)
 		s->state[st].rate = default_rate_for_type(st);
-	cmd.evt_type = EVT_SENSOR_CFG;
-	cmd.sensor_type = st;
-	cmd.cmd = en ? CONFIG_CMD_ENABLE : CONFIG_CMD_DISABLE;
-	cmd.rate = s->state[st].rate;
-	cmd.latency = s->state[st].latency;
+	if (!s->state[hw_st].rate)
+		s->state[hw_st].rate = default_rate_for_type(hw_st);
+	sh_build_hw_cmd(s, hw_st, &cmd);
 	mutex_unlock(&s->cmd_lock);
 
 	ret = chre_send_config_cmd(s, &cmd);
 	if (ret)
-		pr_warn_ratelimited("enable st=%u en=%d failed: %d\n", st, en, ret);
+		pr_warn_ratelimited("enable st=%u(hw=%u) en=%d failed: %d\n",
+				    st, hw_st, en, ret);
 	return ret;
 }
 
@@ -643,11 +692,14 @@ static int sh_set_batch(struct rm6785_sensors *s, u8 st, s64 period_ns,
 			s64 latency_ns)
 {
 	struct sh_config_cmd cmd = { };
+	u8 hw_st;
 	u32 def_rate;
+	bool active;
 
 	if (st == 0 || st >= ST_MAX_NUM)
 		return -EINVAL;
 
+	hw_st = sensor_hw_type(st);
 	def_rate = default_rate_for_type(st);
 	mutex_lock(&s->cmd_lock);
 	if (def_rate == SENSOR_RATE_ONCHANGE || def_rate == SENSOR_RATE_ONESHOT)
@@ -658,14 +710,11 @@ static int sh_set_batch(struct rm6785_sensors *s, u8 st, s64 period_ns,
 		s->state[st].rate = def_rate;
 	s->state[st].latency = latency_ns > 0 ? (u64)latency_ns : 0;
 
-	cmd.evt_type = EVT_SENSOR_CFG;
-	cmd.sensor_type = st;
-	cmd.cmd = s->state[st].enabled ? CONFIG_CMD_ENABLE : CONFIG_CMD_DISABLE;
-	cmd.rate = s->state[st].rate;
-	cmd.latency = s->state[st].latency;
+	sh_build_hw_cmd(s, hw_st, &cmd);
+	active = (cmd.cmd == CONFIG_CMD_ENABLE);
 	mutex_unlock(&s->cmd_lock);
 
-	if (!s->state[st].enabled)
+	if (!active)
 		return 0;
 	return chre_send_config_cmd(s, &cmd);
 }
@@ -674,6 +723,7 @@ static int sh_flush(struct rm6785_sensors *s, u8 st)
 {
 	struct sh_config_cmd cmd = { };
 	struct sh_sensor_event ev = { };
+	u8 hw_st;
 	int ch_idx = ch_for_type(st);
 
 	if (st == 0 || st >= ST_MAX_NUM || ch_idx < 0)
@@ -686,12 +736,13 @@ static int sh_flush(struct rm6785_sensors *s, u8 st)
 		return 0;
 	}
 
+	hw_st = sensor_hw_type(st);
 	mutex_lock(&s->cmd_lock);
 	cmd.evt_type = EVT_SENSOR_CFG;
-	cmd.sensor_type = st;
+	cmd.sensor_type = hw_st;
 	cmd.cmd = CONFIG_CMD_FLUSH;
-	cmd.rate = s->state[st].rate ? s->state[st].rate : default_rate_for_type(st);
-	cmd.latency = s->state[st].latency;
+	cmd.rate = s->state[hw_st].rate ? s->state[hw_st].rate : default_rate_for_type(hw_st);
+	cmd.latency = s->state[hw_st].latency;
 	mutex_unlock(&s->cmd_lock);
 
 	atomic_inc(&s->state[st].flush_cnt);
@@ -718,9 +769,23 @@ static void dispatch_unit(struct rm6785_sensors *s, const struct sh_data_unit *u
 	ev.time_stamp = (s64)u->time_stamp + READ_ONCE(s->time_offset_ns);
 
 	if (u->flush_action == FLUSH_ACTION) {
-		if (atomic_read(&s->state[st].flush_cnt) > 0)
+		u8 alt = sensor_alt_type(st);
+
+		if (atomic_read(&s->state[st].flush_cnt) > 0) {
 			atomic_dec(&s->state[st].flush_cnt);
-		ch_push(&s->ch[ch_idx], &ev);
+			ch_push(&s->ch[ch_idx], &ev);
+		}
+		if (alt && atomic_read(&s->state[alt].flush_cnt) > 0) {
+			int alt_ch = ch_for_type(alt);
+
+			atomic_dec(&s->state[alt].flush_cnt);
+			if (alt_ch >= 0) {
+				struct sh_sensor_event alt_ev = ev;
+
+				alt_ev.handle = ID_FROM_TYPE(alt);
+				ch_push(&s->ch[alt_ch], &alt_ev);
+			}
+		}
 		return;
 	}
 
@@ -824,6 +889,35 @@ static void dispatch_unit(struct rm6785_sensors *s, const struct sh_data_unit *u
 	s->dbg_disp_cnt++;
 	s->dbg_last_st = st;
 	ch_push(&s->ch[ch_idx], &ev);
+
+	/* Match vendor SCP_nanoHub_report_alt_data(): fan out physical
+	 * accel/gyro/mag samples to their enabled UNCALI_* alias on CH_FUSION
+	 * so AOSP 9-axis fusion (Rotation Vector / Maps compass) runs.
+	 */
+	if (u->flush_action == DATA_ACTION) {
+		u8 alt = sensor_alt_type(st);
+
+		if (alt && READ_ONCE(s->state[alt].enabled)) {
+			int alt_ch = ch_for_type(alt);
+
+			if (alt_ch >= 0) {
+				struct sh_sensor_event alt_ev = { };
+
+				alt_ev.handle = ID_FROM_TYPE(alt);
+				alt_ev.flush_action = DATA_ACTION;
+				alt_ev.reserved = ev.reserved;
+				alt_ev.time_stamp = ev.time_stamp;
+				alt_ev.status = u->vec.status;
+				alt_ev.word[0] = u->vec.x;
+				alt_ev.word[1] = u->vec.y;
+				alt_ev.word[2] = u->vec.z;
+				alt_ev.word[3] = u->vec.x_bias;
+				alt_ev.word[4] = u->vec.y_bias;
+				alt_ev.word[5] = u->vec.z_bias;
+				ch_push(&s->ch[alt_ch], &alt_ev);
+			}
+		}
+	}
 }
 
 static void sh_dispatch_work(struct work_struct *work)
