@@ -117,6 +117,7 @@ struct mt6359_gauge {
 	ktime_t last_time;
 	long long current_ua;
 	struct delayed_work sample;
+	bool suspended;
 };
 
 static void mt6359_gauge_maybe_reanchor(struct mt6359_gauge *g);
@@ -280,6 +281,8 @@ static void mt6359_gauge_sample(struct work_struct *work)
 	long long car, dcar = 0;
 	s64 dt_us;
 
+	if (READ_ONCE(g->suspended))
+		return;
 	if (!mt6359_gauge_read_car(g, &car)) {
 		dcar = car - g->last_car;
 		dt_us = ktime_us_delta(now, g->last_time);
@@ -297,7 +300,8 @@ static void mt6359_gauge_sample(struct work_struct *work)
 			g->current_ua = div_s64(duah * 1000000, dt_us);
 		}
 	}
-	schedule_delayed_work(&g->sample, msecs_to_jiffies(MT6359_FG_SAMPLE_MS));
+	if (!READ_ONCE(g->suspended))
+		schedule_delayed_work(&g->sample, msecs_to_jiffies(MT6359_FG_SAMPLE_MS));
 }
 
 static int mt6359_gauge_get_property(struct power_supply *psy,
@@ -726,6 +730,7 @@ static int mt6359_gauge_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	g->dev = &pdev->dev;
 	g->regmap = chip->regmap;
+	platform_set_drvdata(pdev, g);
 
 	/*
 	 * The sense resistor, in the vendor's own units. The vendor board data gives
@@ -1039,12 +1044,38 @@ static const struct of_device_id mt6359_gauge_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, mt6359_gauge_of_match);
 
+static int mt6359_gauge_suspend(struct device *dev)
+{
+	struct mt6359_gauge *g = dev_get_drvdata(dev);
+
+	if (!g)
+		return 0;
+	WRITE_ONCE(g->suspended, true);
+	cancel_delayed_work_sync(&g->sample);
+	return 0;
+}
+
+static int mt6359_gauge_resume(struct device *dev)
+{
+	struct mt6359_gauge *g = dev_get_drvdata(dev);
+
+	if (!g)
+		return 0;
+	WRITE_ONCE(g->suspended, false);
+	schedule_delayed_work(&g->sample, msecs_to_jiffies(MT6359_FG_SAMPLE_MS));
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mt6359_gauge_pm_ops,
+				mt6359_gauge_suspend, mt6359_gauge_resume);
+
 static struct platform_driver mt6359_gauge_driver = {
 	.probe = mt6359_gauge_probe,
 	.remove = mt6359_gauge_remove,
 	.driver = {
 		.name = "mt6359-gauge",
 		.of_match_table = mt6359_gauge_of_match,
+		.pm = pm_sleep_ptr(&mt6359_gauge_pm_ops),
 	},
 };
 module_platform_driver(mt6359_gauge_driver);
