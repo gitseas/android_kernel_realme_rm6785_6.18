@@ -763,6 +763,9 @@ static enum hrtimer_restart bg_vsync_cb(struct hrtimer *t)
 	return HRTIMER_RESTART;
 }
 
+extern bool rm6785_panel_is_blanked(void);
+extern void rm6785_nvt_ts_kick_resume(void);
+
 void begonia_disp_set_screen(bool on);
 void begonia_disp_set_screen(bool on)
 {
@@ -789,6 +792,7 @@ void begonia_disp_set_screen(bool on)
 		}
 		hrtimer_start(&d->vsync_timer, ns_to_ktime(100000000ULL),
 			      HRTIMER_MODE_REL);
+		rm6785_nvt_ts_kick_resume();
 	}
 }
 EXPORT_SYMBOL(begonia_disp_set_screen);
@@ -1757,7 +1761,7 @@ static int bg_disp_pm_notify(struct notifier_block *nb,
 {
 	if (event == PM_SUSPEND_PREPARE)
 		begonia_disp_set_screen(false);
-	else if (event == PM_POST_SUSPEND)
+	else if (event == PM_POST_SUSPEND && !rm6785_panel_is_blanked())
 		begonia_disp_set_screen(true);
 	return NOTIFY_DONE;
 }
